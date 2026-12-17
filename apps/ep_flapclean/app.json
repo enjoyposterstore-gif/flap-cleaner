@@ -1,0 +1,67 @@
+{
+  "id": "ep_flapclean",
+  "title": "Flap Cleaner",
+  "description": "Keeps the lower radiator blind faults 13822A and 138204 out of the engine unit's fault memory: reads the engine unit and clears only those two codes when the app opens, every few minutes while the ignition is on and when the engine is switched off. Starts with the car and has a home-screen widget.",
+  "version": "1.0.0",
+  "vendor": "custom",
+  "loggingId": "OAE1",
+  "iconGlyph": "FC",
+  "autostart": true,
+  "mguHmi": ["ID7"],
+  "signals": {
+    "de.bmw.infrastructure.VehicleCondition": {
+      "_optional": "the ignition and the engine on or off (the timer, and the clear when the engine is switched off); the diagnostic link's sleep guard",
+      "VehicleCondition": "s",
+      "vehicleConditionNoCrc": "s"
+    },
+    "com.harman.infotainment.systemfunctions.tasu.tasu.InternalTasu": {
+      "_instances": "SystemFunctionsInternalTasuInst1",
+      "_methods": ["sendTasuRequest"],
+      "_broadcasts": ["sendTasuResponse"]
+    }
+  },
+  "startWidget": {
+    "comment": "Home-screen widget, as Warm-Up's and Live Data's: the layout and cell names of BMW's Drive Recorder widget on this firmware; the picture goes into BackgroundImage1 (384 x 256), scaled up and cropped centred by the HMI (safe), the edges faded. The small widget gets text lines instead.",
+    "name": "Flap Cleaner",
+    "layout": "LT_Table_OnlineApps_DriveRecorderWidget",
+    "image": "BackgroundImage1",
+    "scale": 2,
+    "size": [384, 256],
+    "safe": [0.09, 0.14],
+    "cells": {
+      "ErrorInfo": [false, "Bool"],
+      "background": [true, "Bool"],
+      "ProgressbarVisible": [false, "Bool"],
+      "TextRecordings": ["", "Text"]
+    }
+  },
+  "screens": [
+    {
+      "name": "MAIN",
+      "kind": "canvas",
+      "title": "Flap Cleaner",
+      "buttons": [
+        ["BTN_RUN", "Check & clear now"],
+        ["BTN_AUTO", "Automatic: on / off"],
+        ["BTN_SETTINGS", "Settings"]
+      ]
+    }
+  ],
+  "settings": [
+    {"key": "auto", "label": "Check and clear automatically", "type": "bool", "default": true},
+    {"key": "interval", "label": "Check every", "type": "number", "unit": "min", "default": 5,
+     "steps": [1, 2, 3, 5, 10, 15, 30]},
+    {"key": "whenOff", "label": "Also when the engine is switched off", "type": "bool", "default": true},
+    {"key": "onOpen", "label": "Also when the app is opened", "type": "bool", "default": true},
+    {"key": "fallback", "label": "If the engine unit won't clear just these codes", "type": "choice", "default": "unit",
+     "options": [["unit", "Clear the engine unit's memory"], ["off", "Leave them"], ["all", "Clear every unit (as Clear all)"]]},
+    {"key": "theme", "label": "Colour theme", "type": "choice", "default": "m_tricolour",
+     "options": [["m_red", "M Red"], ["m_tricolour", "M Tricolour"], ["ice", "Ice White"], ["amber", "Night Amber"]]},
+    {"key": "widgetFit", "label": "Home-screen widget: picture", "type": "choice", "default": "medium",
+     "options": [["small", "Small, clear of the edges"], ["medium", "Medium"], ["large", "Fill the widget"]]},
+    {"key": "layout", "label": "Screen layout", "type": "choice", "default": "full",
+     "options": [["full", "Full screen"], ["standard", "Standard"]]},
+    {"key": "renderer", "label": "Renderer", "type": "choice", "default": "auto",
+     "options": [["auto", "GPU 60 fps (default)"], ["software", "Software"]]}
+  ]
+}

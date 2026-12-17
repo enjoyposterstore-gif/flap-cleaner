@@ -1,0 +1,7 @@
+dist/
+oap-sdk
+__pycache__/
+*.pyc
+.DS_Store
+kit/tools/oapgen/IFConfigGenerator.js
+kit/tools/oapgen/AclGenerator.js
