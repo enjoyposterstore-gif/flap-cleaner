@@ -8,22 +8,24 @@
  *           its status has one of the bits failed now / this cycle / pending / confirmed / since the last clear /
  *           warning lamp (0xAF); "not tested yet" alone (0x50) is no fault. No answer: once, the same request to every
  *           unit at once (functional, as Fault Scanner scans) finds the unit that holds the codes.
- *   Clear : first ONLY these codes: 14 <code> (ISO 14229 ClearDiagnosticInformation with the code as groupOfDTC), to
- *           the unit; refused for its session or conditions: once more in the extended session (10 03, then back to
- *           10 01; never with the engine running); refused otherwise or no answer: to every unit at once (functional; a unit without the code
- *           answers "out of range" and keeps its memory). Then read again.
- *           Only when the unit said it cannot clear single codes (7F 14 31) and the setting "If the engine unit won't
- *           clear just these codes" allows it: the unit's whole memory (14 FF FF FF, as Fault Scanner clears one
- *           unit), or every unit's (Fault Scanner's Clear all), then read again.
- *   A code back at once after a clear the unit took is active right now: the flap's motor or its linkage still fails
- *   its test. It is reported, never answered with a whole-memory clear (that would only wipe the unit's other faults).
- *   A refusal for the conditions (7F 14 22) or no answer: reported as not cleared.
+ *   Clear : a ladder, from the gentlest step down, stopping at the first the unit takes (54):
+ *             code    : 14 <code> to the unit (ISO 14229 ClearDiagnosticInformation with the code as groupOfDTC);
+ *                       refused for its session or conditions: once more in the extended session (10 03, then back
+ *                       to 10 01; never with the engine running);
+ *             codeAll : 14 <code> to every unit at once (functional; a unit without the code keeps its memory);
+ *             unit    : 14 FF FF FF to the unit: its whole memory (as Fault Scanner clears one unit);
+ *             all     : 14 FF FF FF to every unit at once, then to the unit alone if it did not confirm: Fault
+ *                       Scanner's Clear all. The engine units of some cars (this G20's) take no other clear: they
+ *                       answer every other step with 7F 14 22 "conditions not correct".
+ *           How far down it may go is the setting "If the engine unit won't clear just these codes": off (codes
+ *           only), unit, all (default). The step that worked is remembered for 24 h: meanwhile the ladder starts there.
+ *           Then read again: a code back at once after a clear the unit took is active right now (the flap's motor or
+ *           its linkage still fails its test): reported.
  *
  * Every request goes through a guard (o.canSend(reason), Stop all): the moment either says no, the check ends where
  * it is (only a return to the default session, 10 01, still goes out).
  *
- * A unit that answers 7F 14 31 to a single code cannot clear single codes: remembered for 24 h, meanwhile straight
- * to the whole-memory clear (when allowed). Kept in data/flapclean.json with the last 40 checks.
+ * Kept in data/flapclean.json: the step that worked, the units that hold the codes, the last 40 checks.
  */
 const EventEmitter = require('events');
 const fs = require('fs');
@@ -40,18 +42,26 @@ const READ = [0x02, 0xFF];
 const STORED = 0xAF;
 const RETRY_NRC = [0x22, 0x33, 0x7E, 0x7F];
 const KEEP = 40;
-const SELECTIVE_RETRY_MS = 24 * 3600000;
+const METHOD_RETRY_MS = 24 * 3600000;
+const STEPS = ['code', 'codeAll', 'unit', 'all'];
+const DEEPEST = { off: 1, unit: 2, all: 3 };   // the setting "fallback": the last step allowed
 const SETTLE_MS = 1500;
 
 const hex = (n, w) => n.toString(16).toUpperCase().padStart(w || 2, '0');
 const bytesOf = (code) => [0, 2, 4].map((i) => parseInt(code.slice(i, i + 2), 16));
 const nrcText = (n) => NRC[n] || 'NRC ' + hex(n);
+const said = (r) => (!r ? 'no answer' : r[0] === 0x54 ? 'cleared' : r[0] === 0x7F ? nrcText(r[2]) : 'reply ' + r.map((b) => hex(b)).join(''));
+/** Why a clear was not taken, in words. */
+const describe = (r, whole) => (!r ? (whole ? 'no answer to the whole clear' : 'no answer')
+    : r[0] !== 0x7F ? 'reply ' + r.map((b) => hex(b)).join('')
+        : r[2] === 0x22 ? (whole ? 'whole clear refused now (conditions not correct)' : 'refused now (conditions not correct)')
+            : r[2] === 0x31 && !whole ? 'cannot clear single codes' : (whole ? 'whole clear: ' : '') + nrcText(r[2]));
 const dayOf = (t) => { const d = new Date(t); return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate(); };
 
 class Cleaner extends EventEmitter {
     /**
      * o.getDiag(): resolves with the diagnostic link (kit/runtime/diag.js Diag, init done)
-     * o.settings: get('fallback') 'unit' (default) | 'all' | 'off'
+     * o.settings: get('fallback') 'all' (default) | 'unit' | 'off'
      * o.dataDir, o.log; o.sleep(ms) and o.now() for the tests
      */
     constructor(o) {
@@ -67,7 +77,7 @@ class Cleaner extends EventEmitter {
         // may this check send now (main.js: the ignition on, or just switched off; a press of the button)
         this.canSend = o.canSend || (() => true);
         this.file = path.join(o.dataDir, 'flapclean.json');
-        this.s = { units: [DME], selective: null, selectiveAt: 0, history: [], last: null, total: 0, day: '', today: 0, checks: 0 };
+        this.s = { units: [DME], method: null, methodAt: 0, history: [], last: null, total: 0, day: '', today: 0, checks: 0 };
         try { Object.assign(this.s, JSON.parse(fs.readFileSync(this.file, 'utf8'))); } catch (e) { /* first start */ }
         if (!Array.isArray(this.s.units) || !this.s.units.length) this.s.units = [DME];
         if (!Array.isArray(this.s.history)) this.s.history = [];
@@ -77,6 +87,7 @@ class Cleaner extends EventEmitter {
         this.current = null;
         this.stopped = false;           // Stop all (kit/runtime/panic.js): nothing is sent until it ends
         this.lastRunAt = 0;             // this start's last check (the timer counts from it)
+        this.lastEndAt = 0;             // when it ended (the start's every-second clearing counts from it)
         this.discovered = false;        // every unit asked once this start
     }
 
@@ -90,7 +101,7 @@ class Cleaner extends EventEmitter {
         const s = this.s;
         this._day(this.now());
         return { busy: this.busy, phase: this.phase, last: s.last, history: s.history, total: s.total, today: s.today,
-            checks: s.checks, selective: s.selective, units: s.units, lastRunAt: this.lastRunAt };
+            checks: s.checks, method: s.method, units: s.units, lastRunAt: this.lastRunAt };
     }
 
     _changed(phase) {
@@ -120,6 +131,7 @@ class Cleaner extends EventEmitter {
             return this._record({ reason, result: 'error', note: String(e && e.message || e) });
         }).then((rec) => {
             this.busy = false;
+            this.lastEndAt = this.now();
             this._changed('');
             const next = this.queued;
             this.queued = null;
@@ -155,65 +167,48 @@ class Cleaner extends EventEmitter {
         if (!found.length) return this._record({ reason, result: 'clean', other: before.other });
         this.log.info('flapclean: ' + reason + ': found ' + found.map((c) => c + ' (' + before.at[c].map((x) => hex(x.addr) + ' status ' + hex(x.status)).join(', ') + ')').join(', '));
 
-        // 1. only these codes
-        const sent = {};
-        const skipSelective = this.s.selective === false && this.now() - this.s.selectiveAt < SELECTIVE_RETRY_MS;
-        if (!skipSelective) {
-            for (const code of found) {
-                if (this.stopped) break;
-                for (const x of before.at[code]) {
-                    this._changed('Clearing ' + code + '...');
-                    const r = await this._clearCode(diag, x.addr, code);
-                    sent[code] = r;
-                    if (r.nrc === 0x31) { this.s.selective = false; this.s.selectiveAt = this.now(); }
-                    else if (r.ok && this.s.selective !== false) this.s.selective = true;
-                }
-            }
+        // the ladder (see the top): from the remembered step, else from the gentlest; down to the one allowed
+        const fallback = this.settings.get('fallback') || 'all';
+        const deepest = DEEPEST[fallback] !== undefined ? DEEPEST[fallback] : DEEPEST.all;
+        const known = STEPS.indexOf(this.s.method);
+        const from = known >= 0 && known <= deepest && this.now() - this.s.methodAt < METHOD_RETRY_MS ? known : 0;
+        const holders = {};
+        found.forEach((c) => { holders[c] = before.at[c].map((x) => x.addr); });
+        const took = {}, why = {};
+        let deepestUsed = -1;
+        for (let i = from; i <= deepest && !this.stopped; i++) {
+            const left = found.filter((c) => !took[c]);
+            if (!left.length) break;
+            const step = STEPS[i];
+            this._changed(step === 'all' ? 'Clearing every control unit...' : step === 'unit' ? 'Clearing the engine unit...' : 'Clearing ' + left.join(', ') + '...');
+            const res = await this._step(diag, step, left, holders);
+            left.forEach((c) => {
+                if (res[c] && res[c].ok) { took[c] = step; deepestUsed = Math.max(deepestUsed, i); } else why[c] = res[c] ? res[c].why : 'no answer';
+            });
+            this.log.info('flapclean: step ' + step + ': ' + left.map((c) => c + ' ' + (took[c] ? 'taken' : why[c])).join(', '));
         }
+        const allTaken = found.every((c) => took[c]);
+        if (allTaken) { this.s.method = STEPS[deepestUsed]; this.s.methodAt = this.now(); }
         await this.sleep(this.settleMs);
-        let after = await this._read(diag, false);
+        const after = await this._read(diag, false);
         // (no answer to the read after it: a code whose clear was taken counts as cleared, unchecked)
-        let verified = after.answered.length > 0;
-        let still = verified ? found.filter((c) => after.at[c].length) : found.filter((c) => !(sent[c] && sent[c].ok));
-        let how = skipSelective ? null : 'code';
-
-        // 2. the unit's whole memory, or every unit's: only for a unit that can't clear single codes, when allowed
-        const fallback = this.settings.get('fallback') || 'unit';
-        const single = skipSelective || Object.keys(sent).some((c) => sent[c].nrc === 0x31);
-        let whole = null;
-        if (still.length && single && fallback !== 'off') {
-            const units = [];
-            still.forEach((c) => before.at[c].forEach((x) => { if (units.indexOf(x.addr) < 0) units.push(x.addr); }));
-            this._changed(fallback === 'all' ? 'Clearing every control unit...' : 'Clearing the engine unit...');
-            whole = await this._clearWhole(diag, units, fallback);
-            await this.sleep(this.settleMs);
-            const again = await this._read(diag, false);
-            if (again.answered.length) {
-                after = again;
-                verified = true;
-                still = found.filter((c) => again.at[c].length);
-            } else {
-                verified = false;
-                if (whole.ok) still = [];
-            }
-            how = fallback === 'all' ? 'all' : 'unit';
-        }
-
+        const verified = after.answered.length > 0;
         const codes = {};
         found.forEach((c) => {
-            const r = sent[c], taken = (r && r.ok) || (whole && whole.ok);
-            if (still.indexOf(c) < 0) codes[c] = verified ? 'cleared' : 'unchecked';
-            else codes[c] = taken ? (verified ? 'back' : 'unchecked') : 'refused';
+            if (!took[c]) codes[c] = 'refused';
+            else if (!verified) codes[c] = 'unchecked';
+            else codes[c] = after.at[c].length ? 'back' : 'cleared';
         });
+        const still = found.filter((c) => codes[c] === 'refused' || codes[c] === 'back');
+        const how = deepestUsed >= 2 ? STEPS[deepestUsed] : deepestUsed >= 0 ? 'code' : null;
         const cleared = found.filter((c) => codes[c] === 'cleared').length;
         this._day(this.now());
         if (cleared) { this.s.total += cleared; this.s.today += cleared; }
-        const refusals = [].concat(Object.keys(sent).map((c) => sent[c]), whole ? [whole] : [])
-            .filter((r) => r && !r.ok && r.why).map((r) => r.why);
-        const note = still.length && fallback === 'off' && single
-            ? 'The engine unit cannot clear single codes: allow the whole-memory clear in Settings'
-            : found.some((c) => codes[c] === 'back') ? 'Back at once: the flap fails its test right now (motor or linkage)'
-                : refusals.length && still.length ? refusals.filter((x, i, a) => a.indexOf(x) === i).join('; ') : '';
+        const refusals = found.filter((c) => codes[c] === 'refused').map((c) => why[c]).filter((x, i, a) => x && a.indexOf(x) === i);
+        const hint = deepest === 1 ? 'The engine unit won\'t clear just these codes: allow clearing its memory in Settings'
+            : 'The engine unit takes only the clear sent to every unit: allow "Clear every unit" in Settings';
+        const note = refusals.length ? (deepest < 3 ? hint + ' (' + refusals.join('; ') + ')' : refusals.join('; '))
+            : found.some((c) => codes[c] === 'back') ? 'Back at once: the flap fails its test right now (motor or linkage)' : '';
         return this._record({ reason, result: still.length ? (cleared ? 'partly' : 'kept') : verified ? 'cleared' : 'sent', codes, how, other: before.other,
             wiped: how === 'unit' || how === 'all' ? before.other : 0, note });
     }
@@ -222,11 +217,15 @@ class Cleaner extends EventEmitter {
         rec.at = this.now();
         this._day(rec.at);
         this.s.last = rec;
-        // a quiet check (nothing found, by the timer) replaces the quiet one before it: the list keeps what happened
+        // a check like the one before it (nothing found; or the same outcome for the same reason, as the start's
+        // every-second tries) is counted on that line: the list keeps what changed
         const top = this.s.history[0];
-        if (top && rec.result === 'clean' && top.result === 'clean') { top.at = rec.at; top.n = (top.n || 1) + 1; top.reason = rec.reason; } else this.s.history.unshift(rec);
+        const same = top && top.result === rec.result && (rec.result === 'clean'
+            || (top.reason === rec.reason && top.note === rec.note && top.how === rec.how && JSON.stringify(top.codes) === JSON.stringify(rec.codes)));
+        if (same) { top.at = rec.at; top.n = (top.n || 1) + 1; top.reason = rec.reason; } else this.s.history.unshift(rec);
         if (this.s.history.length > KEEP) this.s.history.length = KEEP;
         this._save();
+        this.emit('record', rec);
         this.log.info('flapclean: ' + rec.reason + ': ' + rec.result + (rec.codes ? ' ' + JSON.stringify(rec.codes) : '') + (rec.how ? ' by ' + rec.how : '') + (rec.note ? ' - ' + rec.note : ''));
         return rec;
     }
@@ -276,9 +275,54 @@ class Cleaner extends EventEmitter {
         return res;
     }
 
-    /** 14 <code> to one unit: { ok, nrc, why }. */
-    async _clearCode(diag, addr, code) {
-        const data = bytesOf(code);
+    /** One step of the ladder for these codes: { code: { ok, why } } (ok: every unit holding it took the clear). */
+    async _step(diag, step, left, holders) {
+        const out = {};
+        const byUnit = (replies, whole) => {
+            left.forEach((c) => {
+                const bad = holders[c].map((a) => replies.get(a)).filter((r) => !(r && r[0] === 0x54))[0];
+                out[c] = { ok: !holders[c].some((a) => !(replies.get(a) && replies.get(a)[0] === 0x54)), why: describe(bad, whole) };
+            });
+            return out;
+        };
+        if (step === 'code') {
+            for (const c of left) {
+                const replies = new Map();
+                for (const a of holders[c]) replies.set(a, await this._ask(diag, a, bytesOf(c), c));
+                const bad = holders[c].map((a) => replies.get(a)).filter((r) => !(r && r[0] === 0x54))[0];
+                out[c] = { ok: bad === undefined, why: describe(bad, false) };
+            }
+            return out;
+        }
+        if (step === 'codeAll') {
+            for (const c of left) {
+                let all = new Map();
+                try { all = await diag.functional(0x14, bytesOf(c), { idleMs: 3000, maxMs: 15000 }); } catch (e) { this.log.warn('flapclean: functional clear ' + c + ': ' + e); }
+                this.log.info('flapclean: clear ' + c + ' to every unit: ' + holders[c].map((a) => hex(a) + ' ' + said(all.get(a))).join(', ') + ' (' + all.size + ' units answered)');
+                const bad = holders[c].map((a) => all.get(a)).filter((r) => !(r && r[0] === 0x54))[0];
+                out[c] = { ok: bad === undefined, why: describe(bad, false) };
+            }
+            return out;
+        }
+        const units = [];
+        left.forEach((c) => holders[c].forEach((a) => { if (units.indexOf(a) < 0) units.push(a); }));
+        const replies = new Map();
+        if (step === 'all') {
+            let all = new Map();
+            try { all = await diag.functional(0x14, [0xFF, 0xFF, 0xFF], { idleMs: 5000, maxMs: 25000 }); } catch (e) { this.log.warn('flapclean: clear all: ' + e); }
+            this.log.info('flapclean: clear all: ' + Array.from(all.values()).filter((u) => u[0] === 0x54).length + ' of ' + all.size + ' units cleared; ' + units.map((a) => hex(a) + ' ' + said(all.get(a))).join(', '));
+            units.forEach((a) => { if (all.get(a)) replies.set(a, all.get(a)); });
+        }
+        for (const a of units) {
+            if (replies.get(a) && replies.get(a)[0] === 0x54) continue;
+            replies.set(a, (await this._ask(diag, a, [0xFF, 0xFF, 0xFF], 'whole memory')) || replies.get(a));
+        }
+        return byUnit(replies, true);
+    }
+
+    /** 14 <data> to one unit: asked once more when silent; refused for its session or conditions with the engine not
+     *  running: in the extended session (then back to the default one). The reply, or null. */
+    async _ask(diag, addr, data, what) {
         const accept = (u) => u[0] === 0x54 || (u[0] === 0x7F && u[1] === 0x14);
         const ask = () => diag.physical(addr, 0x14, data, 8000, accept);
         let r = await ask();
@@ -287,48 +331,9 @@ class Cleaner extends EventEmitter {
             const first = r;
             const ext = await this._session(diag, addr, 0x03);
             if (ext) { r = (await ask()) || first; await this._session(diag, addr, 0x01); }
-            this.log.info('flapclean: clear ' + code + ' at ' + hex(addr) + ': ' + nrcText(first[2]) + ', extended session ' + (ext ? 'yes' : 'no') + ', then ' + (r[0] === 0x54 ? 'cleared' : nrcText(r[2])));
+            this.log.info('flapclean: clear ' + what + ' at ' + hex(addr) + ': ' + nrcText(first[2]) + ', extended session ' + (ext ? 'yes' : 'no') + ', then ' + said(r));
         }
-        if (!(r && r[0] === 0x54) && !(r && r[0] === 0x7F && r[2] === 0x31) && !this.stopped) {
-            // as the workshop tester sends a clear: to every unit at once (units that refuse it addressed alone take it)
-            let all = new Map();
-            try { all = await diag.functional(0x14, data, { idleMs: 3000, maxMs: 15000 }); } catch (e) { this.log.warn('flapclean: functional clear ' + code + ': ' + e); }
-            if (all.get(addr)) r = all.get(addr);
-            this.log.info('flapclean: clear ' + code + ' to every unit: ' + (all.get(addr) ? (r[0] === 0x54 ? 'cleared' : nrcText(r[2])) : 'no answer from ' + hex(addr)) + ' (' + all.size + ' units answered)');
-        }
-        const ok = !!(r && r[0] === 0x54), nrc = r && r[0] === 0x7F ? r[2] : null;
-        return { ok, nrc, why: ok ? '' : !r ? 'no answer' : nrc === 0x22 ? 'refused now (conditions not correct)' : nrc === 0x31 ? 'cannot clear single codes' : nrcText(nrc) };
-    }
-
-    /** The whole fault memory: of these units ('unit'), or of every unit ('all', as Fault Scanner's Clear all). */
-    async _clearWhole(diag, units, mode) {
-        const data = [0xFF, 0xFF, 0xFF];
-        const accept = (u) => u[0] === 0x54 || (u[0] === 0x7F && u[1] === 0x14);
-        let all = new Map();
-        if (mode === 'all') {
-            try { all = await diag.functional(0x14, data, { idleMs: 5000, maxMs: 25000 }); } catch (e) { this.log.warn('flapclean: clear all: ' + e); }
-            this.log.info('flapclean: clear all: ' + Array.from(all.values()).filter((u) => u[0] === 0x54).length + ' units cleared');
-        }
-        let ok = true, why = '';
-        for (const addr of units) {
-            let r = all.get(addr);
-            if (!(r && r[0] === 0x54)) {
-                const ask = () => diag.physical(addr, 0x14, data, 8000, accept);
-                r = await ask();
-                if (!r) r = await ask();
-                if (r && r[0] === 0x7F && RETRY_NRC.indexOf(r[2]) >= 0 && !this.engineRunning()) {
-                    const first = r;
-                    const ext = await this._session(diag, addr, 0x03);
-                    if (ext) { r = (await ask()) || first; await this._session(diag, addr, 0x01); }
-                }
-            }
-            if (!(r && r[0] === 0x54)) {
-                ok = false;
-                why = !r ? 'no answer to the whole clear' : r[0] === 0x7F ? (r[2] === 0x22 ? 'whole clear refused now (conditions not correct)' : 'whole clear: ' + nrcText(r[2])) : 'whole clear: reply ' + r.map((b) => hex(b)).join('');
-            }
-            this.log.info('flapclean: whole memory of ' + hex(addr) + ': ' + (r && r[0] === 0x54 ? 'cleared' : why));
-        }
-        return { ok, why };
+        return r;
     }
 
     async _session(diag, addr, n) {
@@ -337,4 +342,4 @@ class Cleaner extends EventEmitter {
     }
 }
 
-module.exports = { Cleaner, CODES, TEXTS, DME, STORED, bytesOf };
+module.exports = { Cleaner, CODES, TEXTS, DME, STORED, STEPS, bytesOf };

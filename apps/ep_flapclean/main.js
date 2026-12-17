@@ -3,11 +3,14 @@
  * Flap Cleaner - keeps the lower radiator blind faults (13822A, 138204: "Lower radiator blind: Control deviation
  * detected", engine unit) out of the fault memory. The reading and clearing are cleaner.js; this file decides when:
  *
- *   - when the app is opened (Settings: Also when the app is opened), and with "Check & clear now";
- *   - every N minutes (Settings: Check every, 5 by default) while the ignition is on: app.json "autostart" has the
- *     platform start the app with the car, and its background part (background()) runs with or without its screen;
+ *   - right after the app starts, the engine starts or the ignition comes on: a check a second after the last one
+ *     ended, until the codes are gone or a clear was taken (Settings: Right after the start: every second until
+ *     cleared); at most 5 minutes of it with the ignition on, then the timer's pace;
+ *   - then every N minutes (Settings: Check every, 1 by default) while the ignition is on: app.json "autostart" has
+ *     the platform start the app with the car, and its background part (background()) runs with or without its screen;
  *   - when the engine is switched off (the car's state leaves "driving" / "starting": kit/runtime/condition.js);
- *   - 25 s after the engine starts or the ignition comes on (the units settle first).
+ *   - when the app is opened (Settings: Also when the app is opened), and with "Check & clear now".
+ * Nothing goes out while the engine is being started (the car's state 8: the starter turning).
  *
  * Nothing is sent while the ignition is off (someone in the car, the car locked: kit/runtime/diag.js keeps quiet
  * then too), nor while Stop all is on (kit/runtime/panic.js).
@@ -24,8 +27,9 @@ const { Cleaner, CODES, TEXTS } = require('./cleaner');
 
 const W = 1600, H = 520;
 const GO = '#2fd27a';
-const START_DELAY = 25000;
-const TICK = 5000;
+const TICK = 250;
+const BURST_GAP = 1000;              // the start's tries: a second after the last one ended
+const BURST_MAX = 5 * 60000;         // that long at most with the ignition on, then the timer's pace
 const OPEN_GAP_MS = 60000;           // opened again within a minute of a check: no new one
 const OFF_WINDOW_MS = 60000;         // the engine switched off: its check may send this long (the kit's own grace)
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -34,10 +38,18 @@ const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', '
 async function background(bg) {
     const { settings, signals, log } = bg;
     // (bg.timing: the tests' shorter delays)
-    const START_DELAY_MS = (bg.timing && bg.timing.startDelay) || START_DELAY, TICK_MS = (bg.timing && bg.timing.tick) || TICK;
+    const T = bg.timing || {};
+    const TICK_MS = T.tick || TICK, GAP_MS = T.burstGap || BURST_GAP, BURST_MS = T.burstMax || BURST_MAX;
     let diagReady = null;
     const getDiag = () => diagReady || (diagReady = new Diag(signals, log).init());
-    const car = { cond: undefined, power: undefined, started: Date.now(), pending: null, pendingAt: 0, offAt: 0 };
+    const car = { cond: undefined, power: undefined, offAt: 0 };
+    const interval = () => (Number(settings.get('interval')) || 1) * 60000;
+    // the start's tries, every second until cleared: armed when the app starts, the engine starts, the ignition comes on
+    const burst = { on: settings.get('burst') !== false, why: 'app started', spent: 0, tick: 0 };
+    const arm = (why) => {
+        if (settings.get('burst') === false) return;
+        burst.on = true; burst.why = why; burst.spent = 0;
+    };
     const auto = () => settings.get('auto') !== false;
     // the ignition on: the car's state 7 and up; a car that sends no state: the head unit's screen on for someone
     const ignition = () => (car.cond !== undefined ? car.cond >= 7 : car.power === true);
@@ -54,13 +66,13 @@ async function background(bg) {
     const cleaner = new Cleaner({ getDiag, settings, log, dataDir: bg.dataDir, settleMs: bg.timing && bg.timing.settle, canSend,
         engineRunning: () => car.cond !== undefined && car.cond >= 8 && car.cond !== 12 });
     const running = (n) => n !== undefined && n >= 8 && n !== 12;
-    const later = (ms, why) => {
-        clearTimeout(car.pending);
-        car.pendingAt = Date.now() + ms;
-        car.pending = setTimeout(() => { car.pending = null; car.pendingAt = 0; if (auto() && ignition()) cleaner.run(why); }, ms);
-    };
+    // a check that found nothing, or whose clear every unit holding the codes took, ends the start's tries
+    cleaner.on('record', (rec) => {
+        if (!burst.on) return;
+        const done = rec.result === 'clean' || (rec.codes && Object.keys(rec.codes).every((c) => rec.codes[c] !== 'refused'));
+        if (done) { burst.on = false; log.info('flapclean: the start\'s tries done (' + rec.result + '): every ' + settings.get('interval') + ' min from now'); }
+    });
     const engineOff = (why) => {
-        clearTimeout(car.pending); car.pending = null; car.pendingAt = 0;
         car.offAt = Date.now();
         if (auto() && settings.get('whenOff') !== false) cleaner.run(why);
     };
@@ -69,8 +81,8 @@ async function background(bg) {
         car.cond = n;
         log.info('flapclean: the car\'s state ' + was + ' -> ' + n);
         if (running(was) && !running(n)) engineOff('engine off');
-        else if (!running(was) && running(n)) later(START_DELAY_MS, 'engine started');
-        else if (!(was >= 7) && n >= 7) later(START_DELAY_MS, 'ignition on');
+        else if (!running(was) && running(n)) arm('engine started');
+        else if (!(was >= 7) && n >= 7) arm('ignition on');
         cleaner.emit('change');
     });
     watchPower(signals, log, (on) => {
@@ -81,24 +93,32 @@ async function background(bg) {
         cleaner.emit('change');
     });
     const timer = setInterval(() => {
-        if (!auto() || !ignition() || cleaner.busy || cleaner.stopped || car.pending) return;
-        if (Date.now() - car.started < START_DELAY_MS) return;
-        const every = (Number(settings.get('interval')) || 5) * 60000;
-        if (Date.now() - cleaner.lastRunAt >= every) cleaner.run(cleaner.lastRunAt ? 'every ' + settings.get('interval') + ' min' : 'car on');
+        const now = Date.now(), dt = burst.tick ? now - burst.tick : 0;
+        burst.tick = now;
+        if (!auto() || !ignition() || cleaner.stopped) return;
+        if (burst.on && (burst.spent += dt) > BURST_MS) {
+            burst.on = false;
+            log.info('flapclean: not cleared in ' + Math.round(BURST_MS / 1000) + ' s of tries: every ' + settings.get('interval') + ' min from now');
+        }
+        if (cleaner.busy || car.cond === 8) return;
+        if (burst.on) {
+            if (now - cleaner.lastEndAt >= GAP_MS) cleaner.run(burst.why);
+            return;
+        }
+        if (now - cleaner.lastRunAt >= interval()) cleaner.run(cleaner.lastRunAt ? 'every ' + settings.get('interval') + ' min' : 'car on');
     }, TICK_MS);
     // (not unref'd: the timer alone keeps the app up; an app that ends by itself counts on the car as a crash)
     void timer;
     if (typeof bg.onPanic === 'function') bg.onPanic((on) => { cleaner.stopped = on; cleaner.emit('change'); });
-    /** When the next check is due (ms), or null with a word why not. */
+    /** When the next check is due (ms), or null with a word why not; burst: the start's every-second tries. */
     const next = () => {
         if (!auto()) return { at: null, why: 'Automatic checks are off' };
         if (!ignition()) return { at: null, why: car.cond === undefined && car.power === undefined ? 'Waiting for the car' : 'Ignition off: no checks' };
-        if (car.pendingAt) return { at: car.pendingAt };
-        const every = (Number(settings.get('interval')) || 5) * 60000;
-        return { at: Math.max(Date.now(), car.started + START_DELAY_MS, (cleaner.lastRunAt || 0) + every) };
+        if (burst.on) return { at: Math.max(Date.now(), (cleaner.lastEndAt || 0) + GAP_MS), burst: true };
+        return { at: Math.max(Date.now(), (cleaner.lastRunAt || 0) + interval()) };
     };
-    log.info('flapclean: running in the background, every ' + settings.get('interval') + ' min' + (auto() ? '' : ' (automatic checks off)'));
-    return { cleaner, car, ignition, next };
+    log.info('flapclean: running in the background, every ' + settings.get('interval') + ' min' + (burst.on ? ', every second until cleared first' : '') + (auto() ? '' : ' (automatic checks off)'));
+    return { cleaner, car, ignition, next, burst };
 }
 
 /* ---------------- words ---------------- */
@@ -117,7 +137,7 @@ const RESULT = {
 function resultText(r) {
     if (!r) return '';
     let s = RESULT[r.result] || r.result;
-    if (r.result === 'clean' && r.n > 1) s += ' (' + r.n + ' checks)';
+    if (r.n > 1) s += ' (' + r.n + ' checks)';
     if (r.codes && (r.result === 'cleared' || r.result === 'partly' || r.result === 'sent')) {
         const done = CODES.filter((c) => r.codes[c] === 'cleared' || r.codes[c] === 'unchecked');
         s += ' ' + done.join(', ') + (HOW[r.how] || '');
@@ -192,7 +212,8 @@ mgu.run({
                 line('Last check ' + clock(last.at) + ' (' + last.reason + '): ' + resultText(last), last.result === 'error' || last.result === 'nolink' ? t.crit : t.text);
             } else line('No check yet', t.dim);
             if (cleaner.stopped) line('Stop all is on: nothing is sent to the car', t.crit);
-            else line(n.at ? 'Next check in ' + mmss(n.at - now) + (settings.get('auto') !== false ? '  ·  every ' + settings.get('interval') + ' min' : '') : n.why, t.dim);
+            else line(n.burst ? 'Start: trying every second until cleared, then every ' + settings.get('interval') + ' min'
+                : n.at ? 'Next check in ' + mmss(n.at - now) + (settings.get('auto') !== false ? '  ·  every ' + settings.get('interval') + ' min' : '') : n.why, n.burst ? t.warn : t.dim);
             line('Cleared today ' + v.today + '  ·  in all ' + v.total + '  ·  checks ' + v.checks, t.dim);
             if (last && last.note && !busy) line(last.note, last.result === 'kept' || last.result === 'partly' ? t.warn : t.dim, 20);
         }
@@ -251,7 +272,7 @@ mgu.run({
             const cells = {
                 Title: [small ? 'Flap Cleaner' : '', 'Text'],
                 TextRecordings: [small ? short(CODES[0]) + '  ' + short(CODES[1]) : '', 'Text'],
-                TextCam: [small ? (v.busy ? 'checking...' : n.at ? 'next check ' + mmss(n.at - Date.now()) : n.why) : '', 'Text'],
+                TextCam: [small ? (n.burst ? 'clearing every second' : v.busy ? 'checking...' : n.at ? 'next check ' + mmss(n.at - Date.now()) : n.why) : '', 'Text'],
                 ProgressbarVisible: [false, 'Bool'],
                 TimeElapsed: [small ? 'cleared today ' + v.today : '', 'Text'],
                 TimeRemaining: [small && last ? 'last ' + clock(last.at) : '', 'Text'],
@@ -289,7 +310,7 @@ mgu.run({
                 cv.text(st[0], x1 - F(10), y + F(26), F(16), c, { font: 'bold', align: 'right' });
             });
             const n = bgd.next(), yb = Y(160);
-            cv.text(v.busy ? (v.phase || 'Checking...') : n.at ? 'Next check ' + mmss(n.at - Date.now()) : n.why, x0, yb, F(15), t.dim, { font: 'bold' });
+            cv.text(n.burst ? 'Clearing every second' : v.busy ? (v.phase || 'Checking...') : n.at ? 'Next check ' + mmss(n.at - Date.now()) : n.why, x0, yb, F(15), n.burst ? t.warn : t.dim, { font: 'bold' });
             cv.text('Today ' + v.today, x1, yb, F(15), t.dim, { font: 'bold', align: 'right' });
             return cv.canvas;
         }

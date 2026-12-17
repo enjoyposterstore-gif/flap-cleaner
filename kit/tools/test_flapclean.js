@@ -29,7 +29,8 @@ const hex = (b) => b.map((x) => (x < 16 ? '0' : '') + x.toString(16).toUpperCase
 const codeOf = (d) => hex(d).replace(/ /g, '');
 
 /**
- * A car: units { addr: { dtcs: { code: status }, single: 'yes' | 'no31' | 'ignore', alone: 'ok' | 'refuse22' |
+ * A car: units { addr: { dtcs: { code: status }, single: 'yes' | 'no31' | 'no22' (single codes refused for the
+ * conditions however sent: this G20's engine unit) | 'ignore', alone: 'ok' | 'refuse22' |
  * 'refuse22ext' (refused alone outside the extended session), silent, active: [codes back at once], quietAfter: n
  * (silent from the n-th read on) } }. Every request is kept in .sent.
  */
@@ -60,6 +61,7 @@ function car(units) {
         if (sid === 0x10) { session[addr] = data[0]; return [0x50, data[0]]; }
         if (sid === 0x14) {
             if (u.alone === 'refuse22all' || (!functional && (u.alone === 'refuse22' || (u.alone === 'refuse22ext' && session[addr] !== 3)))) return [0x7F, 0x14, 0x22];
+            if (u.single === 'no22' && codeOf(data) !== 'FFFFFF') return [0x7F, 0x14, 0x22];
             return clear(u, data);
         }
         return [0x7F, sid, 0x11];
@@ -110,7 +112,7 @@ const fault = () => ({ '13822A': 0x2F, '138204': 0x2F, CD990E: 0x2F });
         ok(c.units[0x12].dtcs.CD990E === 0x2F && c.units[0x60].dtcs.E12C9E === 0x09, 'A: the other faults stay');
         ok(!c.sent.some((s) => / 14 FF FF FF/.test(s)), 'A: no whole-memory clear sent');
         ok(c.sent.indexOf('phys 12 14 13 82 2A') >= 0 && c.sent.indexOf('phys 12 14 13 82 04') >= 0, 'A: 14 13 82 2A and 14 13 82 04 to the engine unit');
-        ok(k.view().selective === true && k.view().today === 2 && k.view().total === 2, 'A: learned single codes work, 2 cleared today');
+        ok(k.view().method === 'code' && k.view().today === 2 && k.view().total === 2, 'A: learned single codes work, 2 cleared today');
     }
     // B. it can't clear single codes (7F 14 31): its whole memory, then straight to it while that is remembered
     {
@@ -122,7 +124,7 @@ const fault = () => ({ '13822A': 0x2F, '138204': 0x2F, CD990E: 0x2F });
         ok(r.wiped === 1, 'B: says one other engine fault went with it');
         ok(c.sent.indexOf('phys 12 14 FF FF FF') >= 0 && !c.sent.some((s) => /^func 14 FF FF FF/.test(s)), 'B: the engine unit only, never every unit');
         ok(c.units[0x60].dtcs.E12C9E === 0x09, 'B: the cluster keeps its fault');
-        ok(k.view().selective === false, 'B: learned: no single codes');
+        ok(k.view().method === 'unit', 'B: learned: the whole memory of the unit');
         c.units[0x12].dtcs = fault(); c.sent.length = 0;
         const k2 = cleaner(c, { dir });                     // a new start reads what was learned
         const r2 = await k2.run('test');
@@ -145,7 +147,7 @@ const fault = () => ({ '13822A': 0x2F, '138204': 0x2F, CD990E: 0x2F });
         ok(r.result === 'partly' && r.codes['13822A'] === 'back' && r.codes['138204'] === 'cleared', 'D: one back at once, one cleared (' + JSON.stringify(r) + ')');
         ok(/Back at once/.test(r.note), 'D: the note says it is active');
         ok(!c.sent.some((s) => / FF FF FF/.test(s)) && c.units[0x12].dtcs.CD990E === 0x2F, 'D: no whole-memory clear for an active fault: the other engine faults stay (' + c.sent.join(' | ') + ')');
-        ok(k.view().selective === true, 'D: single codes still taken as working (the fault is active, not the clear ignored)');
+        ok(k.view().method === 'code', 'D: single codes still taken as working (the fault is active, not the clear ignored)');
     }
     // E. refused addressed alone (7F 14 22), also in the extended session: to every unit at once with the code
     {
@@ -218,12 +220,44 @@ const fault = () => ({ '13822A': 0x2F, '138204': 0x2F, CD990E: 0x2F });
         const r = await k.run('test');
         ok(r === null && c.sent.length === 0, 'J: Stop all: nothing sent');
     }
-    // K. "Clear every unit": the functional whole clear, as Fault Scanner's Clear all
+    // K. "all" allowed, the unit takes its whole clear addressed to it: only its memory, not every unit's
     {
         const c = car({ 0x12: { dtcs: fault(), single: 'no31' }, 0x60: { dtcs: { E12C9E: 0x09 } } });
         const r = await cleaner(c, { settings: { fallback: 'all' } }).run('test');
-        ok(r.result === 'cleared' && r.how === 'all' && c.sent.indexOf('func 14 FF FF FF') >= 0, 'K: every unit cleared (' + JSON.stringify(r) + ')');
-        ok(!Object.keys(c.units[0x60].dtcs).length, 'K: the cluster cleared too');
+        ok(r.result === 'cleared' && r.how === 'unit' && !c.sent.some((x) => /^func 14 FF FF FF/.test(x)), 'K: the engine unit\'s memory only (' + JSON.stringify(r) + ')');
+        ok(c.units[0x60].dtcs.E12C9E === 0x09, 'K: the cluster keeps its fault');
+    }
+    // R. this G20: single codes refused (7F 14 22) addressed alone and to every unit, the whole memory addressed
+    //    alone too; only the clear to every unit at once (Fault Scanner's Clear all) is taken
+    {
+        const g20 = () => car({ 0x12: { dtcs: fault(), single: 'no22', alone: 'refuse22' }, 0x60: { dtcs: { E12C9E: 0x09 } } });
+        const c = g20();
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flapclean-'));
+        const k = cleaner(c, { dir, settings: { fallback: 'all' } });
+        k.engineRunning = () => true;
+        const r = await k.run('test');
+        ok(r.result === 'cleared' && r.how === 'all' && r.codes['13822A'] === 'cleared' && r.codes['138204'] === 'cleared', 'R: cleared as Clear all (' + JSON.stringify(r) + ')');
+        ok(['phys 12 14 13 82 2A', 'func 14 13 82 2A', 'phys 12 14 FF FF FF', 'func 14 FF FF FF'].every((x) => c.sent.indexOf(x) >= 0), 'R: the ladder in order (' + c.sent.join(' | ') + ')');
+        ok(c.sent.indexOf('phys 12 14 13 82 2A') < c.sent.indexOf('func 14 13 82 2A') && c.sent.indexOf('func 14 13 82 2A') < c.sent.indexOf('phys 12 14 FF FF FF')
+            && c.sent.indexOf('phys 12 14 FF FF FF') < c.sent.indexOf('func 14 FF FF FF'), 'R: gentlest first');
+        ok(!c.sent.some((x) => / 10 03/.test(x)), 'R: engine running: no extended session');
+        ok(!Object.keys(c.units[0x60].dtcs).length && k.view().method === 'all', 'R: every unit cleared, learned "all"');
+        c.units[0x12].dtcs = fault(); c.sent.length = 0;
+        const r2 = await cleaner(c, { dir, settings: { fallback: 'all' } }).run('test');
+        ok(r2.result === 'cleared' && !c.sent.some((x) => /^(phys 12|func) 14 (13|FF FF FF)/.test(x) && x !== 'func 14 FF FF FF'), 'R: next start straight to Clear all (' + c.sent.join(' | ') + ')');
+        // the setting missing (a car with no saved settings): the default is "all"
+        const c3 = g20();
+        const r3 = await cleaner(c3, { settings: { fallback: undefined } }).run('test');
+        ok(r3.result === 'cleared' && r3.how === 'all', 'R: default setting reaches Clear all (' + JSON.stringify(r3) + ')');
+        // only the engine unit's memory allowed: kept, the note says what to change
+        const c4 = g20();
+        const r4 = await cleaner(c4, { settings: { fallback: 'unit' } }).run('test');
+        ok(r4.result === 'kept' && r4.codes['13822A'] === 'refused' && /Clear every unit/.test(r4.note) && /conditions not correct/.test(r4.note), 'R: "unit" only: kept, the note says (' + r4.note + ')');
+        ok(!c4.sent.some((x) => /^func 14 FF FF FF/.test(x)), 'R: "unit" only: never every unit');
+        // codes only: no whole clear at all
+        const c5 = g20();
+        const r5 = await cleaner(c5, { settings: { fallback: 'off' } }).run('test');
+        ok(r5.result === 'kept' && !c5.sent.some((x) => / FF FF FF/.test(x)), 'R: "off": no whole clear');
     }
     // L. no answer to the read after the clear: sent, unchecked
     {
@@ -241,12 +275,13 @@ const fault = () => ({ '13822A': 0x2F, '138204': 0x2F, CD990E: 0x2F });
         const saved = JSON.parse(fs.readFileSync(path.join(dir, 'flapclean.json'), 'utf8'));
         ok(saved.history.length === 40 && saved.history[0].reason === 'n44', 'M: 40 kept, newest first');
     }
-    // O. refused for its conditions everywhere (7F 14 22): not cleared, and no whole-memory clear for it
+    // O. refused for its conditions everywhere (7F 14 22), every unit's clear too: not cleared, the note says why
     {
         const c = car({ 0x12: { dtcs: fault(), single: 'yes', alone: 'refuse22all' } });
-        const r = await cleaner(c).run('test');
-        ok(r.result === 'kept' && r.codes['13822A'] === 'refused' && !c.sent.some((s) => / FF FF FF/.test(s)), 'O: refused, no whole clear (' + JSON.stringify(r) + ')');
-        ok(/conditions/.test(r.note), 'O: the note says why (' + r.note + ')');
+        const r = await cleaner(c, { settings: { fallback: 'all' } }).run('test');
+        ok(r.result === 'kept' && r.codes['13822A'] === 'refused' && r.codes['138204'] === 'refused', 'O: refused (' + JSON.stringify(r) + ')');
+        ok(/conditions/.test(r.note) && !/Settings/.test(r.note), 'O: the note says why (' + r.note + ')');
+        ok(c.units[0x12].dtcs.CD990E === 0x2F && r.how === null, 'O: nothing cleared');
     }
     // P. the ignition goes off during a check: it stops there, nothing more is sent
     {
@@ -280,13 +315,15 @@ const fault = () => ({ '13822A': 0x2F, '138204': 0x2F, CD990E: 0x2F });
     require(path.join(APP, 'main.js'));
     ok(impl && typeof impl.background === 'function' && typeof impl.start === 'function', 'main: background and start');
     const watches = {};
-    const set = { auto: true, interval: 0.005, whenOff: true, onOpen: true, fallback: 'unit' };      // 0.005 min = 300 ms
+    const set = { auto: true, burst: true, interval: 0.005, whenOff: true, onOpen: true, fallback: 'all' };      // 0.005 min = 300 ms
     const bg = {
         settings: { get: (k) => set[k], onChange() {}, set(k, v) { set[k] = v; } }, log: LOG,
         dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'flapclean-')), onPanic: (fn) => { bg.panic = fn; },
         signals: { watch: async (iface, inst, handlers) => { watches[iface] = handlers; return { shutdown: async () => {} }; } },
-        timing: { startDelay: 80, tick: 10, settle: 5 },
+        timing: { tick: 5, settle: 5, burstGap: 20, burstMax: 400 },
     };
+    const u = c.units[0x12];
+    u.alone = 'refuse22all';                     // at first the engine unit takes no clear at all
     const b = await impl.background(bg);
     const reasons = () => b.cleaner.view().history.map((h) => h.reason + (h.n > 1 ? ' x' + h.n : '')).reverse();
     const state = (n) => watches['de.bmw.infrastructure.VehicleCondition'].VehicleCondition({ statusConditionVehicle: n });
@@ -294,17 +331,38 @@ const fault = () => ({ '13822A': 0x2F, '138204': 0x2F, CD990E: 0x2F });
     ok(!!watches['de.bmw.infrastructure.VehicleCondition'] && !!watches['de.bmw.infotainment.lifecycle.lifecycle.Lifecycle'], 'main: the car\'s state and the head unit\'s power watched');
     state(5);                                    // someone in the car, ignition off
     await wait(150);
-    ok(!c.sent.length, 'main: ignition off: nothing sent');
+    ok(!c.sent.length && b.burst.on, 'main: ignition off: nothing sent, the start\'s tries wait');
+    state(8);                                    // the starter turning
+    await wait(60);
+    ok(!c.sent.length, 'main: nothing while the engine is being started');
     state(10);                                   // the engine runs
-    await wait(40);
-    ok(!c.sent.length, 'main: not at once when the engine starts');
-    await wait(90);
-    ok(reasons()[0] === 'engine started', 'main: a check after the engine started (' + reasons() + ')');
-    c.units[0x12].dtcs = fault();
-    await wait(420);
-    ok(reasons().some((r) => /^every 0.005 min/.test(r)), 'main: every N minutes while it runs (' + reasons() + ')');
-    c.units[0x12].dtcs = fault();
+    await wait(15);
+    ok(b.cleaner.view().checks >= 1 && reasons()[0] === 'engine started', 'main: at once when the engine runs (' + reasons() + ')');
+    await wait(120);
+    const tries = b.cleaner.view().checks;
+    ok(tries >= 3 && b.burst.on && b.next().burst, 'main: tried again and again while refused (' + tries + ' checks, ' + reasons() + ')');
+    ok(b.cleaner.view().history.length === 1 && b.cleaner.view().history[0].n === tries, 'main: the refused tries are one history line');
+    u.alone = 'ok';                              // now Clear all is taken
+    await wait(80);
+    ok(!b.burst.on && b.cleaner.view().last.result === 'cleared' && b.cleaner.view().last.how === 'code', 'main: tries end once cleared (' + JSON.stringify(b.cleaner.view().last) + ')');
+    const afterBurst = b.cleaner.view().checks;
+    await wait(100);
+    ok(b.cleaner.view().checks === afterBurst, 'main: then no tries every second');
+    u.dtcs = fault();
+    await wait(400);
+    ok(reasons().some((r) => /^every 0.005 min/.test(r)) && u.dtcs['13822A'] === undefined, 'main: then every N minutes (' + reasons() + ')');
+    // refused for good: the tries stop after burstMax with the ignition on
+    u.alone = 'refuse22all'; u.dtcs = fault();
+    state(5); await wait(20); state(10);
+    await wait(30);
+    ok(b.burst.on, 'main: armed again when the engine starts');
+    await wait(500);
+    ok(!b.burst.on, 'main: given up after burstMax, back to the timer');
+    u.alone = 'ok';
+    u.dtcs = fault();
+    await wait(400);
     const before = b.cleaner.view().checks;
+    u.dtcs = fault();
     state(12);                                   // switched off
     await wait(20);
     const last = b.cleaner.view().last;
@@ -328,6 +386,10 @@ const fault = () => ({ '13822A': 0x2F, '138204': 0x2F, CD990E: 0x2F });
     ok(r5 === null && c.sent.length === sent0, 'main: opened with the ignition off: nothing sent');
     const rb = await b.cleaner.run('button');
     ok(rb && c.sent.length > sent0, 'main: the button sends with the ignition off too');
+    // the tries switched off in Settings: none armed
+    set.burst = false;
+    const b2 = await impl.background(Object.assign({}, bg, { dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'flapclean-')) }));
+    ok(!b2.burst.on, 'main: "every second until cleared" off: no tries');
 
     console.log(checks + ' checks, ' + fails + ' failed');
     process.exit(fails ? 1 : 0);
