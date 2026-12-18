@@ -1,34 +1,56 @@
-# Flap Cleaner
+# Fuel Log (formerly Flap Cleaner)
 
-An app for the BMW iDrive 7 head unit (MGU) that keeps two fault codes of the engine unit (DME) out of its fault
-memory:
+An app for the BMW iDrive 7 head unit (MGU): what the car's fuel costs, trip by trip and day by day, in an M-style
+screen and a home-screen widget. In the background it still keeps the lower radiator blind faults `13822A` /
+`138204` out of the engine unit's memory, as Flap Cleaner 1.x did (same app id: it updates in place).
 
-| Code | Text |
+## Fuel
+
+| Counter | What it counts |
 |---|---|
-| `13822A` | Lower radiator blind: Control deviation detected |
-| `138204` | Lower radiator blind: Control deviation detected |
+| **Trip A** | every mile since you pressed **Reset** (an **Undo** for a day after) |
+| **Route** | from **Start** to **Stop** (a shift, an errand, a road trip): it goes on across the car switched off |
+| **Trips** | every drive by itself, on its own: from the engine's start until it has been off and the car standing for 10 minutes |
+| **Days** | each day in the calendar (a drive over midnight is split), the week, the month and the year |
 
-It reads the engine unit and clears them:
+Each shows miles, gallons, dollars and MPG (or km, litres, l/100 km in Settings). Money is the litres times the price
+at that moment: a new price counts from then on, what was spent stays.
+
+Pages: **Dashboard** (Trip A, the route, today / this week / this month, the MPG now, the tank and range, the price
+with - / +), **Trips** (every trip grouped by day), **Calendar** (the month, each day's cost; a day opens its trips and
+routes), **Stats** (week / month / year as bars, the average a day, the totals against the same days of the period
+before), **Routes**, **Flaps**. The widget: Trip A, the route (or the last one), today and this week.
+
+Where the numbers come from:
+- fuel: the engine unit's own fuel rate, read once a second while the engine runs (`22 5656` ml/s, else OBD `01 5E`,
+  else `22 4521` kg/h, as Redline), and the car's fuel injection signal (learned against it) while the unit is busy;
+- distance: the car's speed over time (the odometer's steps when there is no speed);
+- odometer, tank and range: the cluster (KombiIF).
+
+Set the price in **Settings > Fuel price** (to the cent) or with - / + on the Dashboard, or pick it in the list
+*Fuel price per US gallon*. The book lives in the app's data folder (`fuel/`: `state.json`, `days.json`,
+`trips/YYYY-MM.json`, `routes.json`).
+
+## Flaps (in the background)
+
+It reads the engine unit and clears `13822A` / `138204`:
 
 - right after the app starts, the engine starts or the ignition comes on: **every second until they are cleared**
   (at most 5 minutes of tries; can be switched off in Settings);
 - then **every minute** while the ignition is on (1, 2, 3, 5, 10, 15 or 30 in Settings);
 - when the engine is switched off;
-- when the app is opened, and with **Check & clear now**.
-
-It starts with the car by itself (an autostart app: the checks run without its screen) and has a **home-screen
-widget**: the two codes' state, the next check and how many were cleared today. A tap on the widget opens the app.
+- when the Flaps page is opened, and with **Check & clear now**.
 
 Built on the app kit of [idrive7-apps](https://github.com/cauliflowermossgrape/idrive7-apps) (MIT): the fault
 reading and clearing are those of its Fault Scanner (UDS over the head unit's own diagnostic transport, TASU), the
-background start and the widget those of its Warm-Up and Live Data.
+fuel figures those of Redline and Live Data, the background start and the widget those of Warm-Up and Live Data.
 
 ## Install
 
 1. In the MGU Store, add the source `enjoyposterstore-gif/flap-cleaner`.
 2. Pick **Releases**. Type only `owner/repo`.
-3. Install **Flap Cleaner**.
-4. Home screen: add the **Flap Cleaner** widget.
+3. Install (or update) **Fuel Log**.
+4. Home screen: add the **Fuel Log** widget.
 
 ## How it clears
 
@@ -56,14 +78,15 @@ apps: every request is checked first, so a check under way ends where it is.
 > unit's) and resets the engine unit's emission readiness monitors, as any full clear does. Before an emissions
 > inspection, set *If the engine unit won't clear just these codes* to *Leave them* and drive a few days.
 
-The page lists the last 40 checks; the app keeps them in its data folder (`flapclean.json`).
+The Flaps page lists the last 40 checks; the app keeps them in its data folder (`flapclean.json`).
 
 ## Build and test
 
 ```sh
 python3 kit/tools/build.py --store ep_flapclean      # dist/ep_flapclean@<ver>.tgz, without BMW's oap-sdk
 node kit/tools/test_flapclean.js                     # made-up control units and the timer (Node 8 too)
-node kit/tools/preview.js dist/ep_flapclean out wait=2 render   # the page and the widget as PNGs
+node kit/tools/test_fuellog.js                       # the fuel book, the fuel figure, the pages (Node 8 too)
+node kit/tools/preview.js dist/ep_flapclean out wait=2 render BTN_TAB render   # the pages and the widget as PNGs
 python3 tools/make_catalog.py                        # dist/release/: upload to the release tagged "catalog"
 ```
 
@@ -71,13 +94,21 @@ python3 tools/make_catalog.py                        # dist/release/: upload to 
 
 ## По-русски
 
-Приложение для BMW iDrive 7 (MGU): держит память ошибок блока двигателя чистой от кодов **13822A** и **138204**
-(нижние жалюзи радиатора, отклонение регулирования). Сразу после запуска приложения, двигателя или зажигания пробует
-стереть их каждую секунду, пока не сотрёт (не дольше 5 минут), потом проверяет раз в минуту при включённом зажигании,
-когда глушите двигатель и при открытии приложения. Запускается вместе с машиной само, есть виджет для главного экрана.
+**Fuel Log** — учёт бензина и денег для BMW iDrive 7 (MGU) в стиле M. Счётчики: **Trip A** (до кнопки Reset, отмена
+в течение суток), **Route** (от Start до Stop, переживает выключение машины), **поездки** (каждая отдельно,
+заканчивается после 10 минут с заглушенным двигателем) и **дни** (календарь, неделя, месяц, год). Везде мили,
+галлоны, доллары и MPG (в настройках можно км, литры, л/100 км). Цена бензина: Settings > Fuel price (до цента),
+кнопки - / + на дашборде или список *Fuel price per US gallon*; новая цена считается с этого момента, потраченное не
+пересчитывается. Вкладки: Dashboard, Trips, Calendar (день открывается касанием), Stats, Routes, Flaps. Виджет:
+Trip A, маршрут, сегодня и неделя. Расход берётся из блока двигателя (раз в секунду, пока двигатель работает),
+расстояние из скорости машины.
 
-Установка: в MGU Store добавить источник `enjoyposterstore-gif/flap-cleaner`, выбрать **Releases**, установить
-**Flap Cleaner**, на главном экране добавить виджет **Flap Cleaner**.
+В фоне, как Flap Cleaner 1.x, держит память блока двигателя чистой от кодов **13822A** и **138204** (нижние жалюзи
+радиатора): сразу после запуска пробует каждую секунду, пока не сотрёт (не дольше 5 минут), потом раз в минуту при
+включённом зажигании, при выключении двигателя и при открытии вкладки Flaps.
+
+Установка/обновление: в MGU Store источник `enjoyposterstore-gif/flap-cleaner` → **Releases** → **Fuel Log**
+(обновляется поверх Flap Cleaner), на главном экране виджет **Fuel Log**.
 
 Как стирает: сначала только эти два кода (адресно блоку двигателя, потом общим запросом всем блокам), затем всю
 память блока двигателя, и последним шагом общий запрос «стереть всё» всем блокам, как кнопка Clear all в Fault

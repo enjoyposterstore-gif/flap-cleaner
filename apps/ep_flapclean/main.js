@@ -1,40 +1,48 @@
 'use strict';
 /**
- * Flap Cleaner - keeps the lower radiator blind faults (13822A, 138204: "Lower radiator blind: Control deviation
- * detected", engine unit) out of the fault memory. The reading and clearing are cleaner.js; this file decides when:
+ * Fuel Log - what the car's fuel costs: every trip by itself, Trip A until you reset it, a Route from Start to Stop,
+ * each day in a calendar, the week, the month and the year (ledger.js), from the engine unit's fuel figure and the
+ * car's speed (fuel.js). The pages are pages.js; the home-screen widget shows Trip A, the route and today / this week.
  *
+ * In the background, as Flap Cleaner did (cleaner.js), it keeps the lower radiator blind faults 13822A and 138204 out
+ * of the engine unit's fault memory:
  *   - right after the app starts, the engine starts or the ignition comes on: a check a second after the last one
- *     ended, until the codes are gone or a clear was taken (Settings: Right after the start: every second until
- *     cleared); at most 5 minutes of it with the ignition on, then the timer's pace;
- *   - then every N minutes (Settings: Check every, 1 by default) while the ignition is on: app.json "autostart" has
- *     the platform start the app with the car, and its background part (background()) runs with or without its screen;
- *   - when the engine is switched off (the car's state leaves "driving" / "starting": kit/runtime/condition.js);
- *   - when the app is opened (Settings: Also when the app is opened), and with "Check & clear now".
- * Nothing goes out while the engine is being started (the car's state 8: the starter turning).
+ *     ended, until the codes are gone or a clear was taken (at most 5 minutes with the ignition on);
+ *   - then every N minutes (1 by default) while the ignition is on; when the engine is switched off; when the Flaps
+ *     page is opened, and with "Check & clear now". Nothing goes out while the starter turns (the car's state 8).
+ * Nothing is sent while the ignition is off, nor while Stop all is on (kit/runtime/panic.js).
  *
- * Nothing is sent while the ignition is off (someone in the car, the car locked: kit/runtime/diag.js keeps quiet
- * then too), nor while Stop all is on (kit/runtime/panic.js).
- *
- * Home-screen widget (app.json startWidget): the two codes' state, when it last cleared and the next check; the
- * small widget as text lines. A tap on it opens the app.
+ * app.json "autostart": the platform starts the app with the car; background() runs with or without its screen.
  */
+const path = require('path');
 const mgu = require('./kit/mgu');
 const { withAlpha, ScaledCanvas } = require('./kit/canvas');
-const G = require('./kit/gauges');
 const { Diag } = require('./kit/diag');
 const { watchCondition, watchPower } = require('./kit/condition');
-const { Cleaner, CODES, TEXTS } = require('./cleaner');
+const { cardSheet } = require('./kit/sheet');
+const { Cleaner } = require('./cleaner');
+const { Ledger, dayKey, L_PER_GAL } = require('./ledger');
+const { FuelSource } = require('./fuel');
+const { units, clock3 } = require('./units');
+const { pages, M_BLUE, GO } = require('./pages');
 
 const W = 1600, H = 520;
-const GO = '#2fd27a';
 const TICK = 250;
 const BURST_GAP = 1000;              // the start's tries: a second after the last one ended
 const BURST_MAX = 5 * 60000;         // that long at most with the ignition on, then the timer's pace
 const OPEN_GAP_MS = 60000;           // opened again within a minute of a check: no new one
 const OFF_WINDOW_MS = 60000;         // the engine switched off: its check may send this long (the kit's own grace)
-const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const SAMPLE_MS = 500;               // the fuel book's samples
+const FUEL_POLL_MS = 1000;           // the engine unit's fuel figure, while the engine runs
+const SPEED_HOLD_MS = 10000;         // a speed this old still counts (the car sends it when it changes)
 
-/* With or without the screen (autostart): the timer, the engine-off clear. */
+/* the car's own values (no request to any unit): engine, fuel injection counter, speed, odometer / tank / range */
+const CDS = 'de.bmw.infotainment.vehicle.CDS', CDS2 = 'de.bmw.infotainment.vehicle.CDS2', V2 = 'de.bmw.infotainment.vehicle.Vehicle2';
+const KOMBI = 'de.bmw.infotainment.KombiIF';
+const ENGINE = { MOTOR_AUS: 'off', MOTOR_STARTET: 'starting', MOTOR_LAEUFT: 'running', 0: 'off', 1: 'starting', 2: 'running' };
+const numOf = (x) => (typeof x === 'number' ? x : typeof x === 'string' && /^-?\d+(\.\d+)?$/.test(x) ? Number(x) : null);
+
+/* With or without the screen (autostart): the fuel book, the fault cleaner's timer. */
 async function background(bg) {
     const { settings, signals, log } = bg;
     // (bg.timing: the tests' shorter delays)
@@ -100,7 +108,8 @@ async function background(bg) {
             burst.on = false;
             log.info('flapclean: not cleared in ' + Math.round(BURST_MS / 1000) + ' s of tries: every ' + settings.get('interval') + ' min from now');
         }
-        if (cleaner.busy || car.cond === 8) return;
+        // (not while the starter turns, nor over a fuel figure being read: the link turns a second request away)
+        if (cleaner.busy || car.cond === 8 || fuel.busy) return;
         if (burst.on) {
             if (now - cleaner.lastEndAt >= GAP_MS) cleaner.run(burst.why);
             return;
@@ -117,148 +126,182 @@ async function background(bg) {
         if (burst.on) return { at: Math.max(Date.now(), (cleaner.lastEndAt || 0) + GAP_MS), burst: true };
         return { at: Math.max(Date.now(), (cleaner.lastRunAt || 0) + interval()) };
     };
-    log.info('flapclean: running in the background, every ' + settings.get('interval') + ' min' + (burst.on ? ', every second until cleared first' : '') + (auto() ? '' : ' (automatic checks off)'));
-    return { cleaner, car, ignition, next, burst };
-}
 
-/* ---------------- words ---------------- */
-const pad = (n) => (n < 10 ? '0' : '') + n;
-function clock(t) {
-    const d = new Date(t), now = new Date();
-    const hm = pad(d.getHours()) + ':' + pad(d.getMinutes());
-    return d.toDateString() === now.toDateString() ? hm : MONTHS[d.getMonth()] + ' ' + d.getDate() + ' ' + hm;
+    /* ---------- the fuel book ---------- */
+    const ledger = new Ledger({ dir: ensureDir(path.join(bg.dataDir, 'fuel')), log });
+    const fuel = new FuelSource({ getDiag, log, k: ledger.flowK });
+    fuel.onK = (k) => { ledger.flowK = k; ledger.dirty = true; };
+    // the price picked in the HMI's settings (a list in $0.10 steps, where the kit doesn't draw the page's - / +)
+    if (settings.onChange) settings.onChange((k, v) => {
+        if (k !== 'gasPrice' || !(Number(v) > 0)) return;
+        ledger.setPrice(Number(v) / L_PER_GAL);
+        log.info('fuel log: price $' + Number(v).toFixed(2) + '/gal from the settings');
+    });
+    const live = { speed: null, speedAt: 0, engine: null, on: undefined, lph: null, src: '', econ: null, odo: null, tank: null, range: null, seen: {} };
+    const seen = (what, v) => { if (!live.seen[what]) { live.seen[what] = true; log.info('fuel log: first ' + what + ': ' + JSON.stringify(v).slice(0, 300)); } };
+    const watchIt = (iface, handlers, opts) => Promise.resolve().then(() => signals.watch(iface, '1', handlers, log, opts))
+        .catch((e) => { log.warn('fuel log: ' + iface + ': ' + (e && e.message || e)); return null; });
+    watchIt(CDS, { statusEngineStatus: (v) => {
+        seen('engine status', v);
+        const e = v && ENGINE[v.statusEngineRunDrive];
+        if (e) live.engine = e;
+    } });
+    watchIt(CDS2, { statusInjectionVolume: (v) => { if (v) { seen('injection', v); fuel.injection(v.injectionVolumeFuelEngine, Date.now()); } } });
+    watchIt(V2, { statusCarSpeed2: (v) => {
+        const raw = numOf(v && v.speedVehicleCentreOfGravity);
+        if (raw === null || raw >= 65535) return;
+        seen('speed', v);
+        live.speed = raw * 0.015625; live.speedAt = Date.now();
+    } });
+    watchIt(KOMBI, { statusRangeTankStatus: (v) => {
+        if (!v) return;
+        seen('tank / odometer', v);
+        const odo = numOf(v.mileageKilometre), tank = numOf(v.fluidLevelFuelTank), range = numOf(v.range);
+        if (odo !== null && odo > 0 && odo < 16777215) live.odo = odo;
+        if (tank !== null && tank < 255) live.tank = tank;
+        if (range !== null && range < 4095) live.range = range;
+    } }, { pollMs: 10000 });
+    /** the engine: its own status, else the car's state (8 starting, 10 driving); undefined: not known */
+    const engineOn = () => {
+        if (live.engine) return live.engine !== 'off';
+        if (car.cond !== undefined) return car.cond === 8 || car.cond === 10;
+        return undefined;
+    };
+    /** the speed now: the last one sent, for SPEED_HOLD_MS (standing still: as long as it lasts) */
+    const speedNow = (now) => {
+        if (live.speed === null) return null;
+        if (now - live.speedAt <= SPEED_HOLD_MS || live.speed === 0) return live.speed;
+        return null;
+    };
+    const sample = () => {
+        const now = Date.now(), on = engineOn(), f = fuel.lph(on), v = speedNow(now);
+        live.on = on; live.lph = f.lph; live.src = f.src;
+        // the economy now, smoothed over about 3 s (MPG or l/100 km), only while moving
+        if (v > 3 && f.lph !== null) {
+            const U = units(settings.get.bind(settings)), e = U.econN(v, f.lph) === null ? (U.econU === 'MPG' ? 99 : 0) : U.econN(v, f.lph);
+            live.econ = live.econ === null ? e : live.econ + (e - live.econ) * 0.18;
+        } else live.econ = null;
+        const r = ledger.feed(now, { speed: v, lph: f.lph, on: !!on, odo: live.odo, tank: live.tank, range: live.range });
+        if (r.started) log.info('fuel log: a trip started' + (live.odo !== null ? ' at ' + live.odo + ' km' : '') + ', fuel from ' + (f.src || 'nothing yet'));
+        if (r.ended) log.info('fuel log: a trip ended: ' + r.ended.km.toFixed(1) + ' km, ' + r.ended.l.toFixed(2) + ' l, ' + r.ended.cost.toFixed(2) + ' $');
+        ledger.save(false);
+    };
+    let sampleErrs = 0;
+    setInterval(() => { try { sample(); } catch (e) { if (sampleErrs++ % 600 === 0) log.warn('fuel log (' + sampleErrs + 'x): ' + (e && e.stack || e)); } }, (bg.timing && bg.timing.sample) || SAMPLE_MS);
+    // the engine unit's fuel figure, once a second while the engine runs (not while the starter turns, a clear is under
+    // way, nor with Stop all)
+    setInterval(() => {
+        if (engineOn() !== true || !ignition() || car.cond === 8 || live.engine === 'starting' || cleaner.busy || cleaner.stopped) return;
+        fuel.poll().catch(() => {});
+    }, (bg.timing && bg.timing.fuelPoll) || FUEL_POLL_MS);
+    // the head unit going to sleep ends the app: what was counted is kept
+    process.on('exit', () => { try { ledger.save(true); } catch (e) { /* nothing more to do */ } });
+    log.info('fuel log: running in the background; flaps every ' + settings.get('interval') + ' min' + (burst.on ? ', every second until cleared first' : '') + (auto() ? '' : ' (automatic checks off)'));
+    return { cleaner, car, ignition, next, burst, ledger, fuel, live, engineOn };
 }
-const mmss = (ms) => { const s = Math.max(0, Math.ceil(ms / 1000)); return Math.floor(s / 60) + ':' + pad(s % 60); };
-const HOW = { unit: ' (engine unit memory)', all: ' (every unit)' };
-const RESULT = {
-    clean: 'Not stored', cleared: 'Cleared', partly: 'Partly cleared', kept: 'Still stored', sent: 'Clear sent',
-    noanswer: 'No answer', nolink: 'No diagnostic link', error: 'Error', stopped: 'Stopped',
-};
-function resultText(r) {
-    if (!r) return '';
-    let s = RESULT[r.result] || r.result;
-    if (r.n > 1) s += ' (' + r.n + ' checks)';
-    if (r.codes && (r.result === 'cleared' || r.result === 'partly' || r.result === 'sent')) {
-        const done = CODES.filter((c) => r.codes[c] === 'cleared' || r.codes[c] === 'unchecked');
-        s += ' ' + done.join(', ') + (HOW[r.how] || '');
-    }
-    if (r.codes && r.result === 'kept') s += ' ' + CODES.filter((c) => r.codes[c]).map((c) => c + ' ' + r.codes[c]).join(', ');
-    return s;
-}
-/** The last check that says something about the codes (not one stopped, unanswered or failed), else the last. */
-const KNOWN = ['clean', 'cleared', 'partly', 'kept', 'sent'];
-const known = (v) => v.history.filter((r) => KNOWN.indexOf(r.result) >= 0)[0] || v.last;
-/** A code's state from the last check: [label, colour key or colour]. */
-function codeState(last, code) {
-    if (!last) return ['Not checked', 'dim'];
-    const st = last.codes && last.codes[code];
-    if (st === 'cleared') return ['Cleared ' + clock(last.at), GO];
-    if (st === 'unchecked') return ['Clear sent ' + clock(last.at), 'warn'];
-    if (st === 'back') return ['Back at once', 'warn'];
-    if (st === 'refused') return ['Not cleared', 'crit'];
-    if (last.result === 'clean' || (last.codes && !st && last.result !== 'error')) return ['Not stored', GO];
-    return ['Unknown', 'dim'];
-}
+function ensureDir(d) { try { require('fs').mkdirSync(d); } catch (e) { /* there already */ } return d; }
 
 mgu.run({
     background,
     async start(ctx) {
         const { ui, settings, log } = ctx;
         const bgd = ctx.background || await background(ctx);
-        const cleaner = bgd.cleaner;
+        const { cleaner, ledger, live } = bgd;
+        const U = units(settings.get.bind(settings));
         let version = 0, loop = null;
         const changed = () => { version++; if (loop) loop.kick(); };
         cleaner.on('change', changed);
-        // the HMI bar's button names the state (where the HMI draws the bar)
-        const autoLabel = () => Promise.resolve(ui.text('BTN_AUTO', settings.get('auto') === false ? 'Automatic: off' : 'Automatic: on')).catch(() => {});
-        settings.onChange(() => { autoLabel(); changed(); });
-        autoLabel();
+        settings.onChange(() => changed());
 
-        const runNow = (why) => { cleaner.run(why); changed(); };
-        const toggleAuto = () => { settings.set('auto', settings.get('auto') === false, 'app'); changed(); };
-        ui.onClick('BTN_RUN', () => runNow('button'));
-        ui.onClick('BTN_AUTO', toggleAuto);
-        if (ctx.hideButton) { ctx.hideButton('BTN_RUN'); ctx.hideButton('BTN_AUTO'); }
-        if (ctx.onLayout) ctx.onLayout(changed);
-
-        /* ---------- the page ---------- */
-        function codesPanel(cv, t, v) {
-            const p = G.panel(cv, t, 24, 56, 900, 456, 'Radiator flap faults');
-            const busy = v.busy;
-            let bx = 42 + cv.textWidth('Radiator flap faults', 26, { font: 'bold' }) + 28;
-            bx += G.button(cv, t, bx, 69, 0, 40, busy ? 'Working...' : 'Check & clear now', () => runNow('button'), { key: 'run', busy, primary: true }) + 12;
-            G.button(cv, t, bx, 69, 0, 40, settings.get('auto') === false ? 'Automatic: off' : 'Automatic: on', toggleAuto, { key: 'auto' });
-            const last = v.last;
-            CODES.forEach((code, i) => {
-                const y = 130 + i * 96;
-                cv.fillRect(48, y, 852, 84, withAlpha('#ffffff', 0.04));
-                cv.text(code, 68, y + 46, 40, t.text, { font: 'bold' });
-                cv.text(TEXTS[code] + ' · DME', 68, y + 74, 20, t.dim);
-                const st = codeState(known(v), code), c = t[st[1]] || st[1];
-                const pw = Math.max(200, cv.textWidth(st[0], 22, { font: 'bold' }) + 40);
-                G.pill(cv, t, 880 - pw, y + 22, pw, 40, st[0], { color: c, size: 22 });
-            });
-            // the status lines
-            const n = bgd.next(), now = Date.now();
-            let y = 360;
-            const line = (s, c, size) => { if (!s) return; cv.text(fitW(cv, s, size || 24, 852), 48, y, size || 24, c || t.text); y += (size || 24) + 14; };
-            if (busy) {
-                const w = 852, f = ((now / 1200) % 1);
-                cv.roundRect(48, y - 18, w, 8, 4, t.track);
-                cv.roundRect(48 + f * (w - 120), y - 18, 120, 8, 4, t.accent);
-                y += 6;
-                line(v.phase || 'Working...', t.text);
-            } else if (last) {
-                line('Last check ' + clock(last.at) + ' (' + last.reason + '): ' + resultText(last), last.result === 'error' || last.result === 'nolink' ? t.crit : t.text);
-            } else line('No check yet', t.dim);
-            if (cleaner.stopped) line('Stop all is on: nothing is sent to the car', t.crit);
-            else line(n.burst ? 'Start: trying every second until cleared, then every ' + settings.get('interval') + ' min'
-                : n.at ? 'Next check in ' + mmss(n.at - now) + (settings.get('auto') !== false ? '  ·  every ' + settings.get('interval') + ' min' : '') : n.why, n.burst ? t.warn : t.dim);
-            line('Cleared today ' + v.today + '  ·  in all ' + v.total + '  ·  checks ' + v.checks, t.dim);
-            if (last && last.note && !busy) line(last.note, last.result === 'kept' || last.result === 'partly' ? t.warn : t.dim, 20);
-        }
-        const fitW = (cv, s, size, w) => {
-            if (cv.textWidth(s, size) <= w) return s;
-            let k = s.length;
-            while (k > 1 && cv.textWidth(s.slice(0, k) + '…', size) > w) k--;
-            return s.slice(0, k) + '…';
+        /* ---------- what the page shows ---------- */
+        const now0 = new Date();
+        const st = { tab: 0, calMonth: { y: now0.getFullYear(), m: now0.getMonth() }, calDay: dayKey(Date.now()), statsKind: 'week', statsBack: 0, scroll: {}, scrollKey: null };
+        const priceStep = (d) => {
+            const p = Math.max(0.01, Math.round((U.perUnit(ledger.perL) + d) * 100) / 100);
+            ledger.setPrice(U.fromUnit(p));
+            // the settings' list then says the price is the one set here
+            if (Number(settings.get('gasPrice')) > 0) settings.set('gasPrice', 0, 'app');
+            changed();
         };
-        function historyPanel(cv, t, v) {
-            const p = G.panel(cv, t, 948, 56, 628, 456, 'History');
-            const rows = v.history.slice(0, Math.max(1, Math.floor((p.h - 92) / 40)));
-            if (!rows.length) { cv.text('Nothing yet', 972, 170, 24, t.dim); return; }
-            G.table(cv, t, 972, 108, 580, [
-                { label: 'When', w: 150 }, { label: 'Why', w: 150 }, { label: 'Result', w: 280 },
-            ], rows.map((r) => {
-                const bad = r.result === 'kept' || r.result === 'error' || r.result === 'nolink' || r.result === 'noanswer';
-                const good = r.result === 'cleared';
-                return [{ text: clock(r.at), color: t.dim }, fitW(cv, r.reason, 20, 140),
-                    { text: fitW(cv, resultText(r), 20, 276), color: bad ? t.warn : good ? GO : t.text }];
-            }), { rowH: 40, size: 20 });
+        const act = {
+            resetA: () => { ledger.resetTripA(); log.info('fuel log: Trip A reset'); changed(); },
+            undoA: () => { ledger.undoResetTripA(); changed(); },
+            route: () => {
+                if (ledger.route.on) { const r = ledger.routeStop(); log.info('fuel log: route stopped: ' + (r ? r.km.toFixed(1) + ' km, $' + r.cost.toFixed(2) : '')); }
+                else { ledger.routeStart(); log.info('fuel log: route started'); }
+                changed();
+            },
+            price: priceStep,
+            month: (d) => { const m = st.calMonth.m + d; st.calMonth = { y: st.calMonth.y + Math.floor(m / 12), m: ((m % 12) + 12) % 12 }; st.scroll.day = { y: 0, max: 0 }; changed(); },
+            today: () => { const d = new Date(); st.calMonth = { y: d.getFullYear(), m: d.getMonth() }; st.calDay = dayKey(Date.now()); changed(); },
+            pickDay: (k) => { st.calDay = k; st.scroll.day = { y: 0, max: 0 }; changed(); },
+            stats: (k) => { st.statsKind = k; st.statsBack = 0; changed(); },
+            statsBack: (d) => { st.statsBack = Math.max(0, st.statsBack + d); changed(); },
+            flapsNow: () => { cleaner.run('button'); changed(); },
+            flapsAuto: () => { settings.set('auto', settings.get('auto') === false, 'app'); changed(); },
+        };
+        const P = pages({ ledger, live, cleaner, settings, act, st, U, next: bgd.next });
+
+        // the HMI bar's buttons (where the HMI draws the bar): the next page, the route, the flaps
+        ui.onClick('BTN_TAB', () => { st.tab = (st.tab + 1) % P.TABS.length; changed(); });
+        ui.onClick('BTN_ROUTE', () => act.route());
+        ui.onClick('BTN_RUN', () => act.flapsNow());
+        const routeLabel = () => Promise.resolve(ui.text('BTN_ROUTE', ledger.route.on ? 'Stop route' : 'Start route')).catch(() => {});
+        routeLabel();
+        if (ctx.hideButton) { ctx.hideButton('BTN_TAB'); ctx.hideButton('BTN_ROUTE'); ctx.hideButton('BTN_RUN'); }
+        if (ctx.onLayout) ctx.onLayout(changed);
+        if (ctx.onTab) ctx.onTab((i) => {
+            if (i === st.tab && i === 2) act.today();          // Calendar again: back to today
+            st.tab = i; changed();
+            if (i === 5) openedFlaps();
+        });
+        if (ctx.onScroll) ctx.onScroll((dy) => {
+            const s = st.scrollKey && st.scroll[st.scrollKey];
+            if (!s) return false;
+            const y = Math.max(0, Math.min(s.max, s.y + dy)), moved = y !== s.y;
+            s.y = y;
+            if (moved) changed();
+            return moved;
+        });
+
+        // the fuel price in Settings (where the kit draws them): a card with - / + in cents and dimes
+        if (ctx.settingsRow) {
+            ctx.settingsRow({
+                label: 'Fuel price',
+                value: () => U.price(ledger.perL) + U.priceU,
+                open: () => cardSheet({
+                    title: 'Fuel price',
+                    heading: 'Fuel price',
+                    subtitle: () => U.price(ledger.perL) + ' ' + U.priceU.slice(1) + '  ·  counts from now on, what was spent stays',
+                    rows: () => [['Price', U.price(ledger.perL) + U.priceU], ['Trip A so far', U.money(ledger.tripA.cost)], ['Today', U.money(ledger.day(dayKey(Date.now())).cost)]],
+                    actions: [
+                        { label: '-0.10', run: () => priceStep(-0.10) }, { label: '-0.01', run: () => priceStep(-0.01) },
+                        { label: '+0.01', run: () => priceStep(0.01) }, { label: '+0.10', run: () => priceStep(0.10), primary: true },
+                    ],
+                }),
+            });
         }
 
-        let drawn = -1, lastSec = -1;
+        /* ---------- drawing ---------- */
+        let drawn = -1, lastSec = -1, lastLv = -1, glide = false;
         async function render(force) {
-            const v = cleaner.view(), sec = Math.floor(Date.now() / 1000);
-            // the countdown moves once a second; otherwise only changes are drawn
-            if (!force && drawn === version && sec === lastSec && !v.busy) return;
-            drawn = version; lastSec = sec;
+            const sec = Math.floor(Date.now() / 1000);
+            // live numbers move with the fuel book and the clock; otherwise only changes are drawn
+            if (!force && drawn === version && sec === lastSec && ledger.ver === lastLv && !glide && !cleaner.busy) return;
+            drawn = version; lastSec = sec; lastLv = ledger.ver;
             const t = ctx.theme();
             const cv = ctx.canvas(W, H).clear(t.bg);
-            codesPanel(cv, t, v);
-            historyPanel(cv, t, v);
-            const auto = settings.get('auto') !== false;
-            G.frame(cv, t, ['Flap Cleaner'], 0, [auto ? { text: 'Auto · ' + settings.get('interval') + ' min', color: GO } : { text: 'Auto off', color: 'warn' }]);
+            glide = P.draw(cv, t);
+            routeLabel();
             await ui.image('MAIN_GFX', cv);
         }
         loop = ctx.loop('MAIN', 2, () => render(false));
 
-        // opened: a check at once (unless one ran within the last minute)
-        const shown = (on) => {
-            if (!on) return;
-            changed(); setTimeout(changed, 600);
+        // the Flaps page opened: a check at once (unless one ran within the last minute)
+        function openedFlaps() {
             if (settings.get('onOpen') !== false && !cleaner.busy && Date.now() - cleaner.lastRunAt > OPEN_GAP_MS) setTimeout(() => cleaner.run('app opened'), 1500);
-        };
+        }
+        const shown = (on) => { if (on) { changed(); setTimeout(changed, 600); if (st.tab === 5) openedFlaps(); } };
         ui.onVisible((name, on) => { if (name === 'MAIN') shown(on); });
         if (ui.onFocus) ui.onFocus((name, on) => { if (name === 'MAIN' && on) changed(); });
         if (ui.isVisible('MAIN')) shown(true);
@@ -266,16 +309,16 @@ mgu.run({
         /* ---------- the home-screen widget ---------- */
         const WIDGET_FIT = { large: [0, 0, 0, 0], medium: [0.06, 0.04, 0.06, 0.02], small: [0.11, 0.09, 0.11, 0.05] };
         const wcan = {}, wtext = {};
-        function widgetCells(inst, v) {
-            const small = !inst.big, n = bgd.next(), last = v.last;
-            const short = (c) => { const s = codeState(known(v), c)[0]; return c + ' ' + (/^Cleared/.test(s) ? 'cleared' : /^Not stored/.test(s) ? 'ok' : s.toLowerCase()); };
+        function widgetCells(inst) {
+            const small = !inst.big, a = ledger.tripA, r = ledger.route, ws = settings.get('weekStart') === 'mon' ? 1 : 0, wk = ledger.period('week', 0, ws);
+            const today = ledger.day(dayKey(Date.now())), week = ledger.sum(wk.from, wk.to), z = r.on ? r : r.last;
             const cells = {
-                Title: [small ? 'Flap Cleaner' : '', 'Text'],
-                TextRecordings: [small ? short(CODES[0]) + '  ' + short(CODES[1]) : '', 'Text'],
-                TextCam: [small ? (n.burst ? 'clearing every second' : v.busy ? 'checking...' : n.at ? 'next check ' + mmss(n.at - Date.now()) : n.why) : '', 'Text'],
+                Title: [small ? 'Fuel Log' : '', 'Text'],
+                TextRecordings: [small ? 'Trip A ' + U.dist(a.km) + ' ' + U.distU + ' · ' + U.money(a.cost) : '', 'Text'],
+                TextCam: [small ? (r.on ? 'Route ' + U.dist(r.km) + ' ' + U.distU + ' · ' + U.money(r.cost) + ' · ' + clock3(Date.now() - r.start) : z ? 'Last route ' + U.money(z.cost) : 'Route ready') : '', 'Text'],
                 ProgressbarVisible: [false, 'Bool'],
-                TimeElapsed: [small ? 'cleared today ' + v.today : '', 'Text'],
-                TimeRemaining: [small && last ? 'last ' + clock(last.at) : '', 'Text'],
+                TimeElapsed: [small ? 'Today ' + U.money(today.cost) : '', 'Text'],
+                TimeRemaining: [small ? 'Week ' + U.money(week.cost) : '', 'Text'],
             };
             const prev = wtext[inst.spawnId] || (wtext[inst.spawnId] = {});
             Object.keys(cells).forEach((k) => {
@@ -286,8 +329,7 @@ mgu.run({
             });
         }
         function renderWidget(inst) {
-            const v = cleaner.view();
-            if (inst) widgetCells(inst, v);
+            if (inst) widgetCells(inst);
             const sw0 = ctx.spec.startWidget || {};
             const [w, h] = sw0.size || [384, 256], key = w + 'x' + h;
             const cv = (wcan[key] = wcan[key] || new ScaledCanvas(w, h, sw0.scale || 1)).clear([0, 0, 0, 0]);
@@ -299,19 +341,33 @@ mgu.run({
             // the layout (314 x 168 at full size), scaled into the room and centred
             const s = Math.min(1, iw / 314, (y1 - y0) / 168), top = y0 + Math.round((y1 - y0 - 168 * s) / 2);
             const Y = (q) => top + q * s, F = (q) => q * s;
-            const last = v.last;
-            const bad = CODES.some((c) => /Back|Not cleared/.test(codeState(known(v), c)[0]));
-            cv.text('Radiator flaps', x0, Y(18), F(18), t.text, { font: 'bold', spacing: F(0.3) });
-            cv.text(v.busy ? 'CHECKING' : bad ? 'ACTIVE' : last ? 'OK' : '', x1, Y(18), F(15), v.busy ? t.accent2 || t.text : bad ? t.warn : GO, { font: 'bold', spacing: F(0.3), align: 'right' });
-            CODES.forEach((code, i) => {
-                const y = Y(38 + i * 44), st = codeState(known(v), code), c = t[st[1]] || st[1];
-                cv.roundRect(x0, y, iw, F(38), F(6), withAlpha('#ffffff', 0.06));
-                cv.text(code, x0 + F(10), y + F(27), F(22), t.text, { font: 'bold' });
-                cv.text(st[0], x1 - F(10), y + F(26), F(16), c, { font: 'bold', align: 'right' });
-            });
-            const n = bgd.next(), yb = Y(160);
-            cv.text(n.burst ? 'Clearing every second' : v.busy ? (v.phase || 'Checking...') : n.at ? 'Next check ' + mmss(n.at - Date.now()) : n.why, x0, yb, F(15), n.burst ? t.warn : t.dim, { font: 'bold' });
-            cv.text('Today ' + v.today, x1, yb, F(15), t.dim, { font: 'bold', align: 'right' });
+            const a = ledger.tripA, r = ledger.route, now = Date.now(), RED = t.sel || t.crit;
+            const ws = settings.get('weekStart') === 'mon' ? 1 : 0, wk = ledger.period('week', 0, ws);
+            // the M stripes and the name
+            (t.stripes || [t.accent]).forEach((c, i, l) => cv.fillRect(x0 + i * F(14), Y(2), F(12), F(4), c));
+            cv.text('FUEL LOG', x0 + F(48), Y(9), F(13), t.dim, { font: 'bold', spacing: F(1.5) });
+            if (r.on) cv.text('ROUTE ' + clock3(now - r.start), x1, Y(9), F(13), RED, { font: 'bold', spacing: F(0.8), align: 'right' });
+            else cv.text(U.price(ledger.perL) + U.priceU, x1, Y(9), F(13), t.dim, { font: 'bold', align: 'right' });
+            // Trip A
+            const card = (yy, name, z, hot, dimmed) => {
+                cv.roundRect(x0, Y(yy), iw, F(62), F(8), withAlpha('#ffffff', 0.06));
+                cv.fillRect(x0, Y(yy + 8), F(3), F(46), hot ? RED : t.accent2 || M_BLUE);
+                cv.text(name, x0 + F(12), Y(yy + 18), F(12), hot ? RED : t.dim, { font: 'bold', spacing: F(1.2) });
+                const d = U.dist(z.km), dw = cv.textWidth(d, F(30), { font: 'num' });
+                cv.text(d, x0 + F(12), Y(yy + 52), F(30), dimmed ? t.dim : t.text, { font: 'num' });
+                cv.text(' ' + U.distU, x0 + F(12) + dw, Y(yy + 52), F(14), t.dim, { font: 'bold' });
+                // (the number font's big sizes hold no '$': a smaller one in front)
+                const m = U.money(z.cost).replace(/^\$/, ''), mw = cv.textWidth(m, F(24), { font: 'num' }), mc = dimmed ? t.dim : t.text;
+                cv.text(m, x1 - F(10), Y(yy + 34), F(24), mc, { font: 'num', align: 'right' });
+                cv.text('$', x1 - F(12) - mw, Y(yy + 27), F(13), mc, { font: 'bold', align: 'right' });
+                cv.text(U.vol(z.l) + ' ' + U.volU + ' · ' + U.econ(z.km, z.l) + ' ' + (U.econU === 'MPG' ? 'MPG' : ''), x1 - F(10), Y(yy + 53), F(12), t.dim, { font: 'bold', align: 'right' });
+            };
+            card(20, 'TRIP A', a, false, false);
+            const z = r.on ? r : r.last || { km: 0, l: 0, cost: 0 };
+            card(88, r.on ? 'ROUTE' : r.last ? 'LAST ROUTE' : 'ROUTE · READY', z, r.on, !r.on);
+            const today = ledger.day(dayKey(now)), week = ledger.sum(wk.from, wk.to);
+            cv.text('Today ' + U.money(today.cost), x0, Y(166), F(14), t.text, { font: 'bold' });
+            cv.text('Week ' + U.money(week.cost), x1, Y(166), F(14), t.text, { font: 'bold', align: 'right' });
             return cv.canvas;
         }
         if (ctx.widget) {
