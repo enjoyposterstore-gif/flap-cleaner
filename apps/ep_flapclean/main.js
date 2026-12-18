@@ -338,36 +338,39 @@ mgu.run({
             const f = WIDGET_FIT[settings.get('widgetFit')] || WIDGET_FIT.medium;
             const x0 = Math.round(w * (sf[0] + f[0])), x1 = w - Math.round(w * (sf[2] + f[2]));
             const y0 = Math.round(h * (sf[1] + f[1])), y1 = h - Math.round(h * (sf[3] + f[3])), iw = x1 - x0;
-            // the layout (314 x 168 at full size), scaled into the room and centred
-            const s = Math.min(1, iw / 314, (y1 - y0) / 168), top = y0 + Math.round((y1 - y0 - 168 * s) / 2);
+            // The HMI fades the picture towards its edges, the top most (a photo from the car: the top third nearly
+            // black): the layout (314 x 152 at full size) sits low, below the fade, scaled into the room left.
+            // No dim grey on it: labels white, the second line light grey, the cards lighter than the HMI's black.
+            const BOX_W = 314, BOX_H = 152, yTop = Math.max(y0, Math.round(h * 0.27));
+            const s = Math.min(1, iw / BOX_W, (y1 - yTop) / BOX_H), top = y1 - Math.round(BOX_H * s);
             const Y = (q) => top + q * s, F = (q) => q * s;
             const a = ledger.tripA, r = ledger.route, now = Date.now(), RED = t.sel || t.crit;
+            const WHITE = '#ffffff', LBL = withAlpha('#ffffff', 0.92), SUB = '#ccd4df', BLUE = t.accent2 || M_BLUE;
             const ws = settings.get('weekStart') === 'mon' ? 1 : 0, wk = ledger.period('week', 0, ws);
-            // the M stripes and the name
-            (t.stripes || [t.accent]).forEach((c, i, l) => cv.fillRect(x0 + i * F(14), Y(2), F(12), F(4), c));
-            cv.text('FUEL LOG', x0 + F(48), Y(9), F(13), t.dim, { font: 'bold', spacing: F(1.5) });
-            if (r.on) cv.text('ROUTE ' + clock3(now - r.start), x1, Y(9), F(13), RED, { font: 'bold', spacing: F(0.8), align: 'right' });
-            else cv.text(U.price(ledger.perL) + U.priceU, x1, Y(9), F(13), t.dim, { font: 'bold', align: 'right' });
-            // Trip A
-            const card = (yy, name, z, hot, dimmed) => {
-                cv.roundRect(x0, Y(yy), iw, F(62), F(8), withAlpha('#ffffff', 0.06));
-                cv.fillRect(x0, Y(yy + 8), F(3), F(46), hot ? RED : t.accent2 || M_BLUE);
-                cv.text(name, x0 + F(12), Y(yy + 18), F(12), hot ? RED : t.dim, { font: 'bold', spacing: F(1.2) });
+            const card = (yy, name, z, hot, dimmed, extra) => {
+                cv.roundRect(x0, Y(yy), iw, F(62), F(9), withAlpha('#ffffff', 0.13));
+                cv.strokeRoundRect(x0, Y(yy), iw, F(62), F(9), Math.max(1, F(1)), withAlpha('#ffffff', 0.12));
+                cv.roundRect(x0 + F(6), Y(yy + 9), F(4), F(44), F(2), hot ? RED : BLUE);
+                const nw = cv.textWidth(name, F(13), { font: 'bold', spacing: F(1.2) });
+                cv.text(name, x0 + F(17), Y(yy + 18), F(13), hot ? RED : LBL, { font: 'bold', spacing: F(1.2) });
+                if (extra) cv.text(extra, x0 + F(17) + nw + F(8), Y(yy + 18), F(13), WHITE, { font: 'bold' });
+                const c = dimmed ? withAlpha('#ffffff', 0.72) : WHITE;
                 const d = U.dist(z.km), dw = cv.textWidth(d, F(30), { font: 'num' });
-                cv.text(d, x0 + F(12), Y(yy + 52), F(30), dimmed ? t.dim : t.text, { font: 'num' });
-                cv.text(' ' + U.distU, x0 + F(12) + dw, Y(yy + 52), F(14), t.dim, { font: 'bold' });
+                cv.text(d, x0 + F(16), Y(yy + 52), F(30), c, { font: 'num' });
+                cv.text(' ' + U.distU, x0 + F(16) + dw, Y(yy + 52), F(15), SUB, { font: 'bold' });
                 // (the number font's big sizes hold no '$': a smaller one in front)
-                const m = U.money(z.cost).replace(/^\$/, ''), mw = cv.textWidth(m, F(24), { font: 'num' }), mc = dimmed ? t.dim : t.text;
-                cv.text(m, x1 - F(10), Y(yy + 34), F(24), mc, { font: 'num', align: 'right' });
-                cv.text('$', x1 - F(12) - mw, Y(yy + 27), F(13), mc, { font: 'bold', align: 'right' });
-                cv.text(U.vol(z.l) + ' ' + U.volU + ' · ' + U.econ(z.km, z.l) + ' ' + (U.econU === 'MPG' ? 'MPG' : ''), x1 - F(10), Y(yy + 53), F(12), t.dim, { font: 'bold', align: 'right' });
+                const m = U.money(z.cost).replace(/^\$/, ''), mw = cv.textWidth(m, F(25), { font: 'num' });
+                cv.text(m, x1 - F(10), Y(yy + 33), F(25), c, { font: 'num', align: 'right' });
+                cv.text('$', x1 - F(12) - mw, Y(yy + 25), F(14), c, { font: 'bold', align: 'right' });
+                cv.text(U.vol(z.l) + ' ' + U.volU + ' · ' + U.econ(z.km, z.l) + (U.econU === 'MPG' ? ' MPG' : ''), x1 - F(10), Y(yy + 53), F(13), SUB, { font: 'bold', align: 'right' });
             };
-            card(20, 'TRIP A', a, false, false);
+            card(0, 'TRIP A', a, false, false);
             const z = r.on ? r : r.last || { km: 0, l: 0, cost: 0 };
-            card(88, r.on ? 'ROUTE' : r.last ? 'LAST ROUTE' : 'ROUTE · READY', z, r.on, !r.on);
+            card(68, r.on ? 'ROUTE' : r.last ? 'LAST ROUTE' : 'ROUTE · READY', z, r.on, !r.on, r.on ? clock3(now - r.start) : '');
             const today = ledger.day(dayKey(now)), week = ledger.sum(wk.from, wk.to);
-            cv.text('Today ' + U.money(today.cost), x0, Y(166), F(14), t.text, { font: 'bold' });
-            cv.text('Week ' + U.money(week.cost), x1, Y(166), F(14), t.text, { font: 'bold', align: 'right' });
+            cv.text('Today ' + U.money(today.cost), x0 + F(4), Y(150), F(15), WHITE, { font: 'bold' });
+            cv.text(U.price(ledger.perL) + U.priceU, (x0 + x1) / 2, Y(150), F(13), SUB, { font: 'bold', align: 'center' });
+            cv.text('Week ' + U.money(week.cost), x1 - F(4), Y(150), F(15), WHITE, { font: 'bold', align: 'right' });
             return cv.canvas;
         }
         if (ctx.widget) {
