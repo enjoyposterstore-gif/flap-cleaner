@@ -69,3 +69,18 @@
 
 `node kit/tools/test_fuellog.js` (учёт, деление по дням, маршрут, Trip A, цена, источник расхода), старые тесты
 стирания, предпросмотр всех вкладок и виджета (PNG), сборка, Node 8.17.
+
+## 2.1.0 — fill-ups and the phone
+
+- **Fill-ups** (`refuel.js`): the cluster's tank level (KombiIF, every 10 s), the median of the last 60 s (3 readings
+  over 20 s at least) against the level before (`tankBase`, kept in `state.json`, following the level down). A rise of
+  5 l or more seen again 30 s later is a fill-up `{id 'f'+ms, at, before, after, l, perL, cost, odo, kmSince, usedL,
+  prevAt, prevOdo}`; for 10 min after, a higher level raises it. The money is an estimate; the phone sets the receipt.
+- **Sync** (`sync.js`): every record has an id and `rv` (one write counter); each round sends what is newer than what
+  the server took (at most 300), the car's "now" and the price, and takes the phone's deletes, receipts and price
+  (unless the car set its own since). Through the YouTube service's relay (`/run/jap-ridetube-d/fuellog.sock`, RideTube
+  service 0.6.1+), POST to `crmka.ecom-course.online/tools/car-parts/trips/api.php`.
+- **Pages**: Fill-ups and Phone (the pair code, a QR of the page with it, the sync's state, Sync now / New code); the
+  HMI bar's third button syncs on the Phone page. Settings: a *Phone & CRM* card.
+- **The phone page** (`tools/car-parts/trips/` on the CRM): the car now, today / week / month, the price; Trips by
+  day and month, Fill-ups (receipt, delete), Routes, Statistics by month; deletes with a 5 s undo.

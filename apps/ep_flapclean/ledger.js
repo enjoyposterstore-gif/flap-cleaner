@@ -19,6 +19,10 @@
  *   days.json           { 'YYYY-MM-DD': { km, l, cost, driveMs, idleMs, n } }   (n: trips started that day)
  *   trips/YYYY-MM.json  the month's finished trips, oldest first
  *   routes.json         the finished routes, oldest first (the last ROUTES_KEEP)
+ *   refuels.json        the fill-ups the tank's level showed (refuel.js), oldest first (the last REFUELS_KEEP)
+ * Every record kept has an id ('t' / 'r' / 'f' + its start in ms) and rv, a number from one counter (rev) raised at
+ * each write: sync.js sends what is newer than what the server took. The phone may delete a record or set a fill-up's
+ * litres and money from the receipt (deleteRecord, editRefuel).
  * Every date is the car's local time (the kit sets TZ from the cluster's clock: kit/carclock.js).
  */
 const fs = require('fs');
@@ -30,6 +34,7 @@ const SAVE_MS = 60000;
 const SPEED_STALE_MS = 5000;
 const MOVING_KMH = 2;
 const ROUTES_KEEP = 2000;
+const REFUELS_KEEP = 2000;
 const PRICES_KEEP = 100;
 const L_PER_GAL = 3.785411784;
 const PRICE_PER_L = 4.5 / L_PER_GAL;            // a new install: $4.50 a gallon
@@ -42,6 +47,8 @@ const monthKey = (t) => dayKey(t).slice(0, 7);
 /** 'YYYY-MM-DD' -> local midnight (ms) */
 const keyTime = (k) => new Date(Number(k.slice(0, 4)), Number(k.slice(5, 7)) - 1, Number(k.slice(8, 10))).getTime();
 const round = (x, d) => Math.round(x * Math.pow(10, d)) / Math.pow(10, d);
+/** a record's id: its own, else (2.0.x) from its start */
+const idOf = (kind, r) => r.id || (kind === 'trip' ? 't' : kind === 'route' ? 'r' : 'f') + Math.round(r.start || r.at);
 const blank = () => ({ km: 0, l: 0, cost: 0, driveMs: 0, idleMs: 0 });
 const SUMS = ['km', 'l', 'cost', 'driveMs', 'idleMs'];
 function add(a, d) { SUMS.forEach((k) => { a[k] = (a[k] || 0) + (d[k] || 0); }); return a; }
@@ -70,6 +77,13 @@ class Ledger {
         this.odo = isNum(s.odo) ? s.odo : null;            // the last known (for the page while the car says nothing yet)
         this.tank = isNum(s.tank) ? s.tank : null;
         this.range = isNum(s.range) ? s.range : null;
+        this.rev = isNum(s.rev) ? s.rev : 0;                // the records' write counter (sync.js)
+        this.priceRev = isNum(s.priceRev) ? s.priceRev : 0; // rev at the last price set on the car (not from the phone)
+        this.fill = Object.assign(blank(), s.fill || {});   // since the last fill-up: distance and fuel (MPG tank to tank)
+        this.tankBase = s.tankBase && isNum(s.tankBase.level) ? s.tankBase : null;   // refuel.js: the level before
+        this.refuelOpen = s.refuelOpen && typeof s.refuelOpen.id === 'string' ? s.refuelOpen : null;
+        const refuels = readJson(path.join(this.dir, 'refuels.json'), []);
+        this.refuels = Array.isArray(refuels) ? refuels.filter((r) => r && typeof r.id === 'string' && isNum(r.at) && isNum(r.l)) : [];
         const days = readJson(path.join(this.dir, 'days.json'), {}) || {};
         this.days = {};
         Object.keys(days).forEach((k) => { if (/^\d{4}-\d\d-\d\d$/.test(k) && days[k]) this.days[k] = Object.assign(pick(days[k]), { n: isNum(days[k].n) ? days[k].n : 0 }); });
@@ -121,6 +135,7 @@ class Ledger {
         const d = { km, l, cost: l * this.perL, driveMs: moving ? dt : 0, idleMs: !moving && on ? dt : 0 };
         if (!(d.km || d.l || d.driveMs || d.idleMs)) return { started, ended };
         add(this.tripA, d);
+        add(this.fill, d);
         if (this.route.on) add(this.route, d);
         if (this.cur) { add(this.cur, d); if (v > this.cur.vmax) this.cur.vmax = v; }
         add(this._day(now), d);
@@ -146,7 +161,7 @@ class Ledger {
             if (d && d.n > 0) d.n--;
             return null;
         }
-        const tr = { start: c.start, end: c.end, km: round(c.km, 3), l: round(c.l, 4), cost: round(c.cost, 4), driveMs: c.driveMs, idleMs: c.idleMs,
+        const tr = { id: 't' + Math.round(c.start), rv: ++this.rev, start: c.start, end: c.end, km: round(c.km, 3), l: round(c.l, 4), cost: round(c.cost, 4), driveMs: c.driveMs, idleMs: c.idleMs,
             vmax: round(c.vmax || 0, 1), noFuelMs: c.noFuelMs || 0, odo0: c.odo0, odo1: c.odo1, tank0: c.tank0, tank1: c.tank1 };
         const k = monthKey(tr.start), list = this._month(k);
         list.push(tr);
@@ -181,7 +196,8 @@ class Ledger {
         this.savedAt = now;
         this._write(path.join(this.dir, 'state.json'), {
             v: 1, tripA: this.tripA, route: this.route, cur: this.cur, perL: this.perL, prices: this.prices, flowK: this.flowK,
-            odo: this.odo, tank: this.tank, range: this.range,
+            odo: this.odo, tank: this.tank, range: this.range, rev: this.rev, priceRev: this.priceRev, fill: this.fill,
+            tankBase: this.tankBase, refuelOpen: this.refuelOpen,
         });
         this._write(path.join(this.dir, 'days.json'), this.days);
         return true;
@@ -189,9 +205,11 @@ class Ledger {
 
     /* ---------------- buttons ---------------- */
 
-    setPrice(perL) {
+    /** A new price from now on; o.remote: the phone's (not sent back as the car's own). */
+    setPrice(perL, o) {
         if (!isNum(perL) || perL <= 0) return;
         this.perL = round(perL, 6);
+        if (!(o && o.remote)) this.priceRev = ++this.rev;
         const at = this.now(), last = this.prices[this.prices.length - 1];
         // presses in a row (- - - +) are one change
         if (last && at - last.at < 60000) last.perL = this.perL; else this.prices.push({ at, perL: this.perL });
@@ -227,7 +245,7 @@ class Ledger {
 
     routeStop() {
         if (!this.route.on) return null;
-        const r = this.route, rec = Object.assign(pick(r), { start: r.start, end: this.now(), n: r.count });
+        const r = this.route, rec = Object.assign({ id: 'r' + Math.round(r.start), rv: ++this.rev }, pick(r), { start: r.start, end: this.now(), n: r.count });
         SUMS.forEach((k) => { rec[k] = k === 'km' || k === 'l' || k === 'cost' ? round(rec[k], 4) : rec[k]; });
         this.routes.push(rec);
         while (this.routes.length > ROUTES_KEEP) this.routes.shift();
@@ -237,6 +255,117 @@ class Ledger {
         this.save(true);
         return rec;
     }
+
+    /* ---------------- fill-ups (refuel.js finds them) ---------------- */
+
+    /** A new fill-up: kept, the fuel since the last one starts again. */
+    addRefuel(rec) {
+        rec.rv = ++this.rev;
+        this.refuels.push(rec);
+        while (this.refuels.length > REFUELS_KEEP) this.refuels.shift();
+        this.fill = blank();
+        this._writeRefuels();
+        this.ver++; this.dirty = true;
+        this.save(true);
+        return rec;
+    }
+
+    /** A fill-up's litres / money changed (the level still rising, or the phone's receipt). */
+    updateRefuel(id, ch) {
+        const r = this.refuels.find((x) => x.id === id);
+        if (!r) return null;
+        Object.keys(ch).forEach((k) => { if (ch[k] !== undefined) r[k] = ch[k]; });
+        r.rv = ++this.rev;
+        this._writeRefuels();
+        this.ver++; this.dirty = true;
+        this.save(true);
+        return r;
+    }
+
+    _writeRefuels() { this._write(path.join(this.dir, 'refuels.json'), this.refuels); }
+
+    /* ---------------- the phone's changes (sync.js) ---------------- */
+
+    /** The phone deleted a record: gone here too; a trip's totals leave its days. true when something went. */
+    deleteRecord(kind, id) {
+        const t0 = Number(String(id).slice(1));
+        let gone = false;
+        if (kind === 'trip' && isNum(t0)) {
+            const k = monthKey(t0), list = this._month(k), i = list.findIndex((tr) => idOf('trip', tr) === id);
+            if (i >= 0) {
+                const tr = list.splice(i, 1)[0];
+                this._writeMonth(k);
+                this._unday(tr);
+                gone = true;
+            }
+        } else if (kind === 'route') {
+            const i = this.routes.findIndex((r) => idOf('route', r) === id);
+            if (i >= 0) {
+                this.routes.splice(i, 1);
+                this._write(path.join(this.dir, 'routes.json'), this.routes);
+                if (this.route.last && idOf('route', this.route.last) === id) this.route.last = this.routes[this.routes.length - 1] || null;
+                gone = true;
+            }
+        } else if (kind === 'refuel') {
+            const i = this.refuels.findIndex((r) => r.id === id);
+            if (i >= 0) {
+                this.refuels.splice(i, 1);
+                this._writeRefuels();
+                if (this.refuelOpen && this.refuelOpen.id === id) this.refuelOpen = null;
+                gone = true;
+            }
+        }
+        if (gone) { this.ver++; this.dirty = true; this.save(true); }
+        return gone;
+    }
+
+    /** A trip's totals out of the days it ran in (shared by time where it crossed midnight), its count from its first. */
+    _unday(tr) {
+        const span = Math.max(1, tr.end - tr.start);
+        let a = tr.start;
+        while (a <= tr.end) {
+            const k = dayKey(a), next = keyTime(k) + DAY * 1.5, b = Math.min(tr.end, keyTime(dayKey(next)) - 1);
+            const share = (b - a + (b === tr.end ? 0 : 1)) / span, d = this.days[k];
+            if (d) SUMS.forEach((s) => { d[s] = Math.max(0, (d[s] || 0) - (tr[s] || 0) * (tr.end === tr.start ? 1 : share)); });
+            if (d && k === dayKey(tr.start) && d.n > 0) d.n--;
+            if (tr.end === tr.start) break;
+            a = b + 1;
+        }
+    }
+
+    /** The phone's receipt for a fill-up: its litres, money, price. */
+    editRefuel(id, e) {
+        const ch = {};
+        if (isNum(e.l) && e.l > 0) ch.l = e.l;
+        if (isNum(e.cost) && e.cost >= 0) ch.cost = e.cost;
+        if (isNum(e.perL) && e.perL > 0) ch.perL = e.perL;
+        if (e.paid) ch.paid = true;
+        return this.updateRefuel(id, ch);
+    }
+
+    /**
+     * What sync.js has to send: every record written after rev `since` (an older one without rv counts as 0), oldest
+     * write first, at most n. -> { trips, routes, refuels, top (the highest rv in it), more }
+     */
+    pending(since, n) {
+        const all = [];
+        const months = {};
+        Object.keys(this.days).forEach((k) => { months[k.slice(0, 7)] = true; });
+        try { fs.readdirSync(this.tripsDir).forEach((f) => { const m = /^(\d{4}-\d\d)\.json$/.exec(f); if (m) months[m[1]] = true; }); } catch (e) { /* none */ }
+        Object.keys(months).forEach((m) => this._month(m).forEach((tr) => { if ((tr.rv || 0) > since) all.push(['trips', 'trip', tr]); }));
+        this.routes.forEach((r) => { if ((r.rv || 0) > since) all.push(['routes', 'route', r]); });
+        this.refuels.forEach((r) => { if ((r.rv || 0) > since) all.push(['refuels', 'refuel', r]); });
+        all.sort((a, b) => (a[2].rv || 0) - (b[2].rv || 0));
+        const out = { trips: [], routes: [], refuels: [], top: since, more: all.length > n };
+        all.slice(0, n).forEach((x) => {
+            out[x[0]].push(Object.assign({}, x[2], { id: idOf(x[1], x[2]) }));
+            out.top = Math.max(out.top, x[2].rv || 0);
+        });
+        return out;
+    }
+
+    /** How many records wait to be sent. */
+    pendingCount(since) { const p = this.pending(since, 1e9); return p.trips.length + p.routes.length + p.refuels.length; }
 
     /* ---------------- asking ---------------- */
 
@@ -316,4 +445,4 @@ class Ledger {
     firstDay() { const k = Object.keys(this.days).sort()[0]; return k || null; }
 }
 
-module.exports = { Ledger, dayKey, monthKey, keyTime, blank, add, END_MS, MAX_DT, SAVE_MS, PRICE_PER_L, L_PER_GAL, DAY };
+module.exports = { Ledger, dayKey, monthKey, keyTime, blank, add, idOf, END_MS, MAX_DT, SAVE_MS, PRICE_PER_L, L_PER_GAL, DAY };

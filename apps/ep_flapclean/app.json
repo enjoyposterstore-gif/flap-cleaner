@@ -1,8 +1,8 @@
 {
   "id": "ep_flapclean",
   "title": "Fuel Log",
-  "description": "Fuel and money log in M style: every trip by itself, Trip A until you reset it and a Route from Start to Stop (miles, gallons, dollars, MPG), a calendar with each day's spending, week / month / year statistics and a home-screen widget. The fuel comes from the engine unit's own figure, the distance from the car's speed. In the background it also keeps the lower radiator blind faults 13822A and 138204 out of the engine unit's memory (as Fault Scanner's Clear all).",
-  "version": "2.0.1",
+  "description": "Fuel and money log in M style: every trip by itself, Trip A until you reset it and a Route from Start to Stop (miles, gallons, dollars, MPG), fill-ups found by themselves from the tank's level (how much, the money, MPG tank to tank), a calendar with each day's spending, week / month / year statistics and a home-screen widget. Everything syncs with your phone (a page to view, delete, set a fill-up from its receipt) through the YouTube app's service. The fuel comes from the engine unit's own figure, the distance from the car's speed. In the background it also keeps the lower radiator blind faults 13822A and 138204 out of the engine unit's memory (as Fault Scanner's Clear all).",
+  "version": "2.1.0",
   "vendor": "custom",
   "loggingId": "OAE1",
   "iconGlyph": "FL",

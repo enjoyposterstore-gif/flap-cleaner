@@ -1,7 +1,7 @@
 'use strict';
 /**
- * pages.js - the app's pages (1600 x 520, the kit's G20-style panels): Dashboard, Trips, Calendar, Stats, Routes,
- * Flaps. Each draws from the fuel book (ledger.js), the live values and the fault cleaner; the page's buttons and
+ * pages.js - the app's pages (1600 x 520, the kit's G20-style panels): Dashboard, Trips, Calendar, Stats, Fill-ups,
+ * Routes, Phone (the CRM sync: sync.js), Flaps. Each draws from the fuel book (ledger.js), the live values and the fault cleaner; the page's buttons and
  * the calendar's days are touch / controller targets where the kit runs the screen (cv.own).
  *
  *   const P = pages(env);  P.draw(cv, t)   (env: see main.js)
@@ -11,15 +11,17 @@ const G = require('./kit/gauges');
 const { dayKey, keyTime } = require('./ledger');
 const { dur, clock3, hm, dayName, shortDate, DAYS, MONTHS, MONTHS_LONG } = require('./units');
 const { CODES, TEXTS } = require('./cleaner');
+const qr = require('./kit/qr');
 
 const W = 1600;
-const TABS = ['Dashboard', 'Trips', 'Calendar', 'Stats', 'Routes', 'Flaps'];
+const TABS = ['Dashboard', 'Trips', 'Calendar', 'Stats', 'Fill-ups', 'Routes', 'Phone', 'Flaps'];
+const TANK_L = 59;                   // a G20's tank (330i / M340i), raised by any fill-up seen above it
 const GO = '#2fd27a';
 const M_BLUE = '#2b7de9';
 const LBL = { font: 'bold', spacing: 1.2 };
 
 function pages(env) {
-    const { ledger, live, cleaner, settings, act, st } = env;
+    const { ledger, live, cleaner, settings, act, st, sync } = env;
     const U = env.U;
     const h24 = () => settings.get('clock') === '24';
     const time = (t) => hm(t, h24());
@@ -418,6 +420,138 @@ function pages(env) {
         });
     }
 
+    /* ---------------- Fill-ups (refuel.js) ---------------- */
+    /** distance from the fill-up before: the odometer's, else the app's own count */
+    const fillKm = (f) => (f.odo !== null && f.odo !== undefined && f.prevOdo !== null && f.prevOdo !== undefined && f.odo > f.prevOdo ? f.odo - f.prevOdo : f.kmSince || 0);
+    function fillups(cv, t) {
+        const tankCap = Math.max(TANK_L, ...ledger.refuels.map((f) => f.after || 0));
+        // the tank now
+        {
+            const p = G.panel(cv, t, 24, 50, 492, 462, 'Tank'), x = p.x, y = p.y, lv = ledger.tank, rg = ledger.range;
+            num(cv, t, lv !== null ? U.vol(lv, 1) : '--', x + 22, y + 140, 84, { unit: U.volU, unitSize: 28 });
+            cv.text('of ~' + U.vol(tankCap, 1) + ' ' + U.volU, x + p.w - 22, y + 40, 18, t.dim, { align: 'right' });
+            const bx = x + 22, bw = p.w - 44, by = y + 166, f = lv !== null ? Math.max(0, Math.min(1, lv / tankCap)) : 0;
+            cv.roundRect(bx, by, bw, 16, 8, t.track);
+            if (f > 0) cv.roundRect(bx, by, Math.max(16, bw * f), 16, 8, f < 0.15 ? red(t) : (t.accent2 || M_BLUE));
+            [0.25, 0.5, 0.75].forEach((q) => cv.fillRect(bx + bw * q, by + 3, 2, 10, withAlpha(t.bg, 0.6)));
+            cv.text('Range ' + (rg !== null ? U.dist(rg, 0) + ' ' + U.distU : '--') + (ledger.odo !== null ? '   ·   odometer ' + U.dist(ledger.odo, 0) + ' ' + U.distU : ''), x + 22, y + 214, 19, t.dim);
+            rule(cv, x + 22, y + 236, p.w - 44);
+            label(cv, t, 'Since the last fill-up', x + 22, y + 266);
+            const fl = ledger.fill, cw = (p.w - 44) / 3;
+            metric(cv, t, x + 22, y + 290, 'Distance', U.dist(fl.km), U.distU, { size: 32 });
+            metric(cv, t, x + 22 + cw, y + 290, 'Fuel', U.vol(fl.l), U.volU, { size: 32 });
+            metric(cv, t, x + 22 + 2 * cw, y + 290, U.econU === 'MPG' ? 'Economy' : 'Average', U.econ(fl.km, fl.l), U.econU === 'MPG' ? 'MPG' : '', { size: 32 });
+            const last = ledger.refuels[ledger.refuels.length - 1];
+            cv.text(fit(cv, last ? 'Last fill-up ' + dayName(last.at) + ', ' + time(last.at) + '  ·  +' + U.vol(last.l, 1) + ' ' + U.volU + '  ·  ' + (last.paid ? '' : '~') + U.money(last.cost)
+                : 'The fill-ups show here by themselves: a tank level ' + U.vol(5, 1) + ' ' + U.volU + ' or more above the one before', 17, p.w - 44), x + 22, p.y + p.h - 22, 17, t.dim);
+        }
+        // the list
+        const p = G.panel(cv, t, 540, 50, 1036, 462, 'Fill-ups'), x = p.x, w = p.w;
+        const mo = ledger.period('month', 0), inMonth = ledger.refuels.filter((f) => dayKey(f.at) >= mo.from);
+        const ms = inMonth.reduce((a, f) => { a.l += f.l; a.cost += f.cost || 0; return a; }, { l: 0, cost: 0 });
+        cv.text('This month:  ' + inMonth.length + (inMonth.length === 1 ? ' fill-up' : ' fill-ups') + '  ·  ' + U.vol(ms.l) + ' ' + U.volU + '  ·  ' + U.money(ms.cost),
+            x + w - 20, p.y + 40, 20, t.dim, { align: 'right' });
+        const heads = [['Fill-up', x + 20, 'left'], ['Added', x + w * 0.50, 'right'], ['Price', x + w * 0.64, 'right'], ['Economy', x + w * 0.80, 'right'], ['Cost', x + w - 24, 'right']];
+        heads.forEach((hd) => label(cv, t, hd[0], hd[1], p.y + 78, { size: 13, align: hd[2] }));
+        const list = ledger.refuels.slice().reverse(), top = p.y + 92, bottom = p.y + p.h - 8;
+        if (!list.length) {
+            cv.text('No fill-up seen yet.', x + 20, top + 50, 24, t.text);
+            cv.text('Fill up as always: when the car is on again the app sees the tank higher than before and writes', x + 20, top + 92, 19, t.dim);
+            cv.text('the date, how much went in, the money (by the price set here) and the economy since the fill-up before.', x + 20, top + 120, 19, t.dim);
+            cv.text('On the phone (the Phone page) the amount from the receipt can be set.', x + 20, top + 148, 19, t.dim);
+            return;
+        }
+        scrolled(cv, t, 'fills', x, top, w, bottom, list.length * 70, (sy) => {
+            list.forEach((f, i) => {
+                const y = top - sy + i * 70;
+                if (y + 70 < top || y > bottom) return;
+                cv.text(dayName(f.at), x + 20, y + 30, 22, t.text, { font: 'bold' });
+                cv.text(time(f.at) + '  ·  ' + U.vol(f.before, 1) + ' to ' + U.vol(f.after, 1) + ' ' + U.volU + (f.odo !== null && f.odo !== undefined ? '  ·  ' + U.dist(f.odo, 0) + ' ' + U.distU : ''), x + 20, y + 56, 16, t.dim);
+                if (f.paid) pillTxt(cv, t, x + 300, y + 10, 'Receipt', GO, { size: 13 });
+                num(cv, t, '+' + U.vol(f.l, 1), x + w * 0.50, y + 42, 26, { align: 'right', unit: U.volU, unitSize: 16 });
+                num(cv, t, U.price(f.perL), x + w * 0.64, y + 42, 22, { align: 'right', unit: U.priceU, unitSize: 14 });
+                const km = fillKm(f), first = !f.prevAt;
+                num(cv, t, first || !(km > 0) ? '--' : U.econ(km, f.l), x + w * 0.80, y + 42, 26, { align: 'right', unit: U.econU === 'MPG' ? 'MPG' : '', unitSize: 16, color: first ? t.dim : t.text });
+                num(cv, t, (f.paid ? '' : '~') + U.money(f.cost), x + w - 24, y + 42, 28, { align: 'right' });
+                rule(cv, x + 20, y + 69, w - 40, 0.06);
+            });
+        });
+    }
+
+    /* ---------------- Phone (sync.js) ---------------- */
+    const SYNC_WORD = {
+        waiting: ['Starting', 'dim'], syncing: ['Syncing', 'accent2'], ok: ['Synced', GO], offline: ['No internet', 'warn'],
+        'no-service': ['Needs the YouTube service', 'crit'], error: ['Server error', 'crit'],
+    };
+    const ago = (ts) => {
+        if (!ts) return 'never';
+        const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
+        if (s < 60) return 'just now';
+        if (s < 3600) return Math.round(s / 60) + ' min ago';
+        if (dayKey(ts) === dayKey(Date.now())) return 'today ' + time(ts);
+        return dayName(ts) + ', ' + time(ts);
+    };
+    let qrMemo = null;
+    function drawQr(cv, text, x, y, size) {
+        if (!qrMemo || qrMemo.text !== text) qrMemo = { text, q: qr.encode(Buffer.from(text, 'utf8'), { ecl: 'M' }) };
+        const q = qrMemo.q, n = q.size + 8, m = Math.floor(size / n), w = m * n, x0 = x + Math.floor((size - w) / 2), y0 = y + Math.floor((size - w) / 2);
+        cv.fillRect(x0, y0, w, w, '#ffffff');
+        for (let r = 0; r < q.size; r++) {
+            let c = 0;
+            while (c < q.size) {
+                if (!q.get(c, r)) { c++; continue; }
+                let e = c;
+                while (e < q.size && q.get(e, r)) e++;
+                cv.fillRect(x0 + (c + 4) * m, y0 + (r + 4) * m, (e - c) * m, m, '#000000');
+                c = e;
+            }
+        }
+    }
+    function phone(cv, t) {
+        const url = sync.pageUrl, host = url.replace(/^https:\/\//, '').replace(/\/$/, '');
+        {
+            const p = G.panel(cv, t, 24, 50, 1000, 462, 'Your phone'), x = p.x + 22, y = p.y, qs = 300;
+            label(cv, t, '1   Open on the phone', x, y + 76);
+            cv.text(fit(cv, host, 26, p.w - qs - 80, { font: 'bold' }), x, y + 112, 26, t.text, { font: 'bold' });
+            label(cv, t, '2   Type the code (or scan the code on the right)', x, y + 168);
+            cv.text(sync.pairText, x, y + 240, 64, t.text, { font: 'bold', spacing: 6 });
+            const ph = sync.phones;
+            cv.text(ph ? (ph === 1 ? 'One phone sees this car' : ph + ' phones see this car') : 'No phone yet', x, y + 290, 20, ph ? GO : t.dim);
+            cv.text('There: trips, fill-ups, routes and the totals; delete a record, set a fill-up', x, y + 330, 18, t.dim);
+            cv.text('from its receipt, the fuel price. It all comes back here by itself.', x, y + 356, 18, t.dim);
+            if (cv.own) G.button(cv, t, x, p.y + p.h - 70, 200, 50, 'New code', () => act.newPair(), { key: 'newPair', confirm: true });
+            drawQr(cv, url + '?pair=' + sync.pair, p.x + p.w - qs - 24, y + 64, qs);
+            cv.text('the page with the code', p.x + p.w - 24 - qs / 2, y + 64 + qs + 28, 15, t.dim, { align: 'center' });
+        }
+        const p = G.panel(cv, t, 1048, 50, 528, 462, 'Sync'), x = p.x + 22, y = p.y, w = p.w - 44;
+        const sw = SYNC_WORD[sync.status] || [sync.status, 'dim'], c = t[sw[1]] || (sw[1] === 'accent2' ? M_BLUE : sw[1]);
+        pillTxt(cv, t, x, y + 64, sw[0], c, { size: 20 });
+        cv.text('Last sync  ' + ago(sync.lastOk), x, y + 140, 22, t.text);
+        const n = sync.pending();
+        cv.text(n ? n + (n === 1 ? ' record' : ' records') + ' waiting to go' : 'Nothing waiting', x, y + 174, 20, n ? t.warn : t.dim);
+        const why = {
+            ok: 'Every 2 minutes while driving, at once after a trip, a fill-up or a route.',
+            syncing: 'Sending...', waiting: 'The first round in a few seconds.',
+            offline: 'The car has no internet now: it tries again by itself; nothing is lost.',
+            'no-service': 'The car\'s internet is the YouTube app\'s service (MGU Store, 0.6.1 or newer). Install it: this syncs by itself then.',
+            error: sync.err,
+        }[sync.status] || sync.err;
+        wrap(cv, why || '', x, y + 222, w, 18, 26, t.dim, 4);
+        if (sync.err && sync.status !== 'ok' && sync.status !== 'error') wrap(cv, sync.err, x, y + 340, w, 15, 21, withAlpha(t.dim, 0.8), 2);
+        if (cv.own) G.button(cv, t, x, p.y + p.h - 70, 200, 50, sync.busy ? 'Syncing...' : 'Sync now', () => act.syncNow(), { key: 'syncNow', primary: true, busy: sync.busy });
+    }
+    /** text over lines of width w (at most max lines) */
+    function wrap(cv, s, x, y, w, size, lh, color, max) {
+        const words = String(s).split(/\s+/);
+        let line = '', n = 0;
+        const out = (l) => { if (n < max) cv.text(n === max - 1 && words.length ? fit(cv, l, size, w) : l, x, y + n * lh, size, color); n++; };
+        while (words.length) {
+            const wd = words.shift(), tr = line ? line + ' ' + wd : wd;
+            if (cv.textWidth(tr, size) > w && line) { out(line); line = wd; } else line = tr;
+        }
+        if (line) out(line);
+    }
+
     /* ---------------- Flaps (the fault cleaner, as 1.1.0) ---------------- */
     const RESULT = {
         clean: 'Not stored', cleared: 'Cleared', partly: 'Partly cleared', kept: 'Still stored', sent: 'Clear sent',
@@ -500,7 +634,7 @@ function pages(env) {
     }
 
     /* ---------------- the page ---------------- */
-    const DRAW = [dashboard, trips, calendar, stats, routes, flaps];
+    const DRAW = [dashboard, trips, calendar, stats, fillups, routes, phone, flaps];
     function draw(cv, t) {
         gliding = false;
         st.scrollKey = null;

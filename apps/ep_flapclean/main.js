@@ -23,6 +23,8 @@ const { cardSheet } = require('./kit/sheet');
 const { Cleaner } = require('./cleaner');
 const { Ledger, dayKey, L_PER_GAL } = require('./ledger');
 const { FuelSource } = require('./fuel');
+const { RefuelWatch } = require('./refuel');
+const { Sync } = require('./sync');
 const { units, clock3 } = require('./units');
 const { pages, M_BLUE, GO } = require('./pages');
 
@@ -35,6 +37,7 @@ const OFF_WINDOW_MS = 60000;         // the engine switched off: its check may s
 const SAMPLE_MS = 500;               // the fuel book's samples
 const FUEL_POLL_MS = 1000;           // the engine unit's fuel figure, while the engine runs
 const SPEED_HOLD_MS = 10000;         // a speed this old still counts (the car sends it when it changes)
+const SYNC_TICK_MS = 5000;           // is a sync round due (sync.js keeps its own pace)
 
 /* the car's own values (no request to any unit): engine, fuel injection counter, speed, odometer / tank / range */
 const CDS = 'de.bmw.infotainment.vehicle.CDS', CDS2 = 'de.bmw.infotainment.vehicle.CDS2', V2 = 'de.bmw.infotainment.vehicle.Vehicle2';
@@ -50,6 +53,7 @@ async function background(bg) {
     const TICK_MS = T.tick || TICK, GAP_MS = T.burstGap || BURST_GAP, BURST_MS = T.burstMax || BURST_MAX;
     let diagReady = null;
     const getDiag = () => diagReady || (diagReady = new Diag(signals, log).init());
+    let bgSync = null;
     const car = { cond: undefined, power: undefined, offAt: 0 };
     const interval = () => (Number(settings.get('interval')) || 1) * 60000;
     // the start's tries, every second until cleared: armed when the app starts, the engine starts, the ignition comes on
@@ -82,6 +86,8 @@ async function background(bg) {
     });
     const engineOff = (why) => {
         car.offAt = Date.now();
+        // the trip's last figures to the phone while the head unit still runs
+        if (bgSync) bgSync.kick(3000);
         if (auto() && settings.get('whenOff') !== false) cleaner.run(why);
     };
     watchCondition(signals, log, (n) => {
@@ -128,14 +134,44 @@ async function background(bg) {
     };
 
     /* ---------- the fuel book ---------- */
-    const ledger = new Ledger({ dir: ensureDir(path.join(bg.dataDir, 'fuel')), log });
+    const fuelDir = ensureDir(path.join(bg.dataDir, 'fuel'));
+    const ledger = new Ledger({ dir: fuelDir, log });
     const fuel = new FuelSource({ getDiag, log, k: ledger.flowK });
     fuel.onK = (k) => { ledger.flowK = k; ledger.dirty = true; };
+    /* ---------- the CRM and the phone (sync.js, through the YouTube service's internet) ---------- */
+    const r1 = (x, d) => (typeof x === 'number' && isFinite(x) ? Math.round(x * Math.pow(10, d || 0)) / Math.pow(10, d || 0) : null);
+    const sums = (a) => ({ km: r1(a.km, 2), l: r1(a.l, 3), cost: r1(a.cost, 2), driveMs: a.driveMs | 0, idleMs: a.idleMs | 0 });
+    /** what the phone shows as "in the car now" (and its units) */
+    const snapshot = () => {
+        const now = Date.now(), a = ledger.tripA, rt = ledger.route;
+        return {
+            at: now, app: bg.spec && bg.spec.version, tz: new Date().getTimezoneOffset(),
+            units: { dist: settings.get('distUnit') || 'mi', vol: settings.get('volUnit') || 'gal', clock: settings.get('clock') || '12', weekStart: settings.get('weekStart') || 'sun' },
+            engine: engineOn() === true, speed: r1(speedNow(now), 1),
+            tripA: Object.assign({ since: a.since }, sums(a)),
+            route: rt.on ? Object.assign({ on: true, start: rt.start }, sums(rt)) : { on: false },
+            trip: ledger.cur ? Object.assign({ start: ledger.cur.start }, sums(ledger.cur)) : null,
+            today: sums(ledger.day(dayKey(now))), fill: sums(ledger.fill),
+            tank: ledger.tank, range: ledger.range, odo: ledger.odo, perL: r1(ledger.perL, 6),
+        };
+    };
+    const sync = new Sync({ ledger, dir: fuelDir, log, version: bg.spec && bg.spec.version, state: snapshot,
+        onPrice: (perL) => {
+            log.info('fuel log: price $' + (perL * L_PER_GAL).toFixed(2) + '/gal from the phone');
+            // the settings' list then says the price is the one set elsewhere
+            if (Number(settings.get('gasPrice')) > 0 && settings.set) settings.set('gasPrice', 0, 'app');
+        } });
+    bgSync = sync;
+    const refuel = new RefuelWatch({ ledger, log, onRefuel: (rec, isNew) => sync.kick(isNew ? 5000 : 60000) });
+    // (snapshot: engineOn / speedNow below, asked only once the rounds run)
+    setInterval(() => { Promise.resolve(sync.tick(engineOn() === true)).catch(() => {}); }, (bg.timing && bg.timing.sync) || SYNC_TICK_MS);
+
     // the price picked in the HMI's settings (a list in $0.10 steps, where the kit doesn't draw the page's - / +)
     if (settings.onChange) settings.onChange((k, v) => {
         if (k !== 'gasPrice' || !(Number(v) > 0)) return;
         ledger.setPrice(Number(v) / L_PER_GAL);
         log.info('fuel log: price $' + Number(v).toFixed(2) + '/gal from the settings');
+        sync.kick(20000);
     });
     const live = { speed: null, speedAt: 0, engine: null, on: undefined, lph: null, src: '', econ: null, odo: null, tank: null, range: null, seen: {} };
     const seen = (what, v) => { if (!live.seen[what]) { live.seen[what] = true; log.info('fuel log: first ' + what + ': ' + JSON.stringify(v).slice(0, 300)); } };
@@ -160,6 +196,8 @@ async function background(bg) {
         if (odo !== null && odo > 0 && odo < 16777215) live.odo = odo;
         if (tank !== null && tank < 255) live.tank = tank;
         if (range !== null && range < 4095) live.range = range;
+        // a fill-up: the level risen against the one before (refuel.js)
+        if (tank !== null) refuel.feed(Date.now(), tank, live.odo);
     } }, { pollMs: 10000 });
     /** the engine: its own status, else the car's state (8 starting, 10 driving); undefined: not known */
     const engineOn = () => {
@@ -183,7 +221,7 @@ async function background(bg) {
         } else live.econ = null;
         const r = ledger.feed(now, { speed: v, lph: f.lph, on: !!on, odo: live.odo, tank: live.tank, range: live.range });
         if (r.started) log.info('fuel log: a trip started' + (live.odo !== null ? ' at ' + live.odo + ' km' : '') + ', fuel from ' + (f.src || 'nothing yet'));
-        if (r.ended) log.info('fuel log: a trip ended: ' + r.ended.km.toFixed(1) + ' km, ' + r.ended.l.toFixed(2) + ' l, ' + r.ended.cost.toFixed(2) + ' $');
+        if (r.ended) { log.info('fuel log: a trip ended: ' + r.ended.km.toFixed(1) + ' km, ' + r.ended.l.toFixed(2) + ' l, ' + r.ended.cost.toFixed(2) + ' $'); sync.kick(); }
         ledger.save(false);
     };
     let sampleErrs = 0;
@@ -197,7 +235,7 @@ async function background(bg) {
     // the head unit going to sleep ends the app: what was counted is kept
     process.on('exit', () => { try { ledger.save(true); } catch (e) { /* nothing more to do */ } });
     log.info('fuel log: running in the background; flaps every ' + settings.get('interval') + ' min' + (burst.on ? ', every second until cleared first' : '') + (auto() ? '' : ' (automatic checks off)'));
-    return { cleaner, car, ignition, next, burst, ledger, fuel, live, engineOn };
+    return { cleaner, car, ignition, next, burst, ledger, fuel, live, engineOn, sync, refuel };
 }
 function ensureDir(d) { try { require('fs').mkdirSync(d); } catch (e) { /* there already */ } return d; }
 
@@ -206,11 +244,12 @@ mgu.run({
     async start(ctx) {
         const { ui, settings, log } = ctx;
         const bgd = ctx.background || await background(ctx);
-        const { cleaner, ledger, live } = bgd;
+        const { cleaner, ledger, live, sync } = bgd;
         const U = units(settings.get.bind(settings));
         let version = 0, loop = null;
         const changed = () => { version++; if (loop) loop.kick(); };
         cleaner.on('change', changed);
+        sync.onChange = changed;
         settings.onChange(() => changed());
 
         /* ---------- what the page shows ---------- */
@@ -221,6 +260,7 @@ mgu.run({
             ledger.setPrice(U.fromUnit(p));
             // the settings' list then says the price is the one set here
             if (Number(settings.get('gasPrice')) > 0) settings.set('gasPrice', 0, 'app');
+            sync.kick(20000);
             changed();
         };
         const act = {
@@ -229,6 +269,7 @@ mgu.run({
             route: () => {
                 if (ledger.route.on) { const r = ledger.routeStop(); log.info('fuel log: route stopped: ' + (r ? r.km.toFixed(1) + ' km, $' + r.cost.toFixed(2) : '')); }
                 else { ledger.routeStart(); log.info('fuel log: route started'); }
+                sync.kick();
                 changed();
             },
             price: priceStep,
@@ -239,21 +280,32 @@ mgu.run({
             statsBack: (d) => { st.statsBack = Math.max(0, st.statsBack + d); changed(); },
             flapsNow: () => { cleaner.run('button'); changed(); },
             flapsAuto: () => { settings.set('auto', settings.get('auto') === false, 'app'); changed(); },
+            syncNow: () => { sync.kick(0); Promise.resolve(sync.tick(bgd.engineOn() === true)).catch(() => {}); changed(); },
+            newPair: () => { sync.newPair(); log.info('fuel log: a new code for the phone'); changed(); },
         };
-        const P = pages({ ledger, live, cleaner, settings, act, st, U, next: bgd.next });
+        const P = pages({ ledger, live, cleaner, settings, act, st, U, next: bgd.next, sync });
+        const TAB = (name) => P.TABS.indexOf(name);
 
         // the HMI bar's buttons (where the HMI draws the bar): the next page, the route, the flaps
         ui.onClick('BTN_TAB', () => { st.tab = (st.tab + 1) % P.TABS.length; changed(); });
         ui.onClick('BTN_ROUTE', () => act.route());
-        ui.onClick('BTN_RUN', () => act.flapsNow());
-        const routeLabel = () => Promise.resolve(ui.text('BTN_ROUTE', ledger.route.on ? 'Stop route' : 'Start route')).catch(() => {});
+        // (on the Phone page the bar's third button syncs)
+        ui.onClick('BTN_RUN', () => (st.tab === TAB('Phone') ? act.syncNow() : act.flapsNow()));
+        let labels = '';
+        const routeLabel = () => {
+            const r = ledger.route.on ? 'Stop route' : 'Start route', f = st.tab === TAB('Phone') ? 'Sync now' : 'Clear flap faults now';
+            if (labels === r + f) return;
+            labels = r + f;
+            Promise.resolve(ui.text('BTN_ROUTE', r)).catch(() => {});
+            Promise.resolve(ui.text('BTN_RUN', f)).catch(() => {});
+        };
         routeLabel();
         if (ctx.hideButton) { ctx.hideButton('BTN_TAB'); ctx.hideButton('BTN_ROUTE'); ctx.hideButton('BTN_RUN'); }
         if (ctx.onLayout) ctx.onLayout(changed);
         if (ctx.onTab) ctx.onTab((i) => {
-            if (i === st.tab && i === 2) act.today();          // Calendar again: back to today
+            if (i === st.tab && i === TAB('Calendar')) act.today();          // Calendar again: back to today
             st.tab = i; changed();
-            if (i === 5) openedFlaps();
+            if (i === TAB('Flaps')) openedFlaps();
         });
         if (ctx.onScroll) ctx.onScroll((dy) => {
             const s = st.scrollKey && st.scroll[st.scrollKey];
@@ -282,6 +334,22 @@ mgu.run({
             });
         }
 
+        // the phone's code and the sync, in Settings too
+        if (ctx.settingsRow) {
+            const word = () => ({ ok: 'Synced', syncing: 'Syncing', waiting: 'Starting', offline: 'No internet', 'no-service': 'Needs the YouTube service', error: 'Server error' }[sync.status] || sync.status);
+            ctx.settingsRow({
+                label: 'Phone & CRM',
+                value: () => sync.pairText + '  ·  ' + word(),
+                open: () => cardSheet({
+                    title: 'Phone & CRM',
+                    heading: () => 'Phone code ' + sync.pairText,
+                    subtitle: () => sync.pageUrl.replace(/^https:\/\//, '') + '  ·  ' + word(),
+                    rows: () => [['Code', sync.pairText], ['Phones', String(sync.phones)], ['Waiting', String(sync.pending())]],
+                    actions: [{ label: 'New code', run: () => act.newPair() }, { label: 'Sync now', run: () => act.syncNow(), primary: true }],
+                }),
+            });
+        }
+
         /* ---------- drawing ---------- */
         let drawn = -1, lastSec = -1, lastLv = -1, glide = false;
         async function render(force) {
@@ -301,7 +369,7 @@ mgu.run({
         function openedFlaps() {
             if (settings.get('onOpen') !== false && !cleaner.busy && Date.now() - cleaner.lastRunAt > OPEN_GAP_MS) setTimeout(() => cleaner.run('app opened'), 1500);
         }
-        const shown = (on) => { if (on) { changed(); setTimeout(changed, 600); if (st.tab === 5) openedFlaps(); } };
+        const shown = (on) => { if (on) { changed(); setTimeout(changed, 600); if (st.tab === TAB('Flaps')) openedFlaps(); } };
         ui.onVisible((name, on) => { if (name === 'MAIN') shown(on); });
         if (ui.onFocus) ui.onFocus((name, on) => { if (name === 'MAIN' && on) changed(); });
         if (ui.isVisible('MAIN')) shown(true);

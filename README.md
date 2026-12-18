@@ -12,6 +12,7 @@ screen and a home-screen widget. In the background it still keeps the lower radi
 | **Route** | from **Start** to **Stop** (a shift, an errand, a road trip): it goes on across the car switched off |
 | **Trips** | every drive by itself, on its own: from the engine's start until it has been off and the car standing for 10 minutes |
 | **Days** | each day in the calendar (a drive over midnight is split), the week, the month and the year |
+| **Fill-ups** | found by themselves: the tank's level (the cluster's) 5 l (1.3 gal) or more above the level before, seen for 30 s (after the car was off too) |
 
 Each shows miles, gallons, dollars and MPG (or km, litres, l/100 km in Settings). Money is the litres times the price
 at that moment: a new price counts from then on, what was spent stays.
@@ -19,7 +20,26 @@ at that moment: a new price counts from then on, what was spent stays.
 Pages: **Dashboard** (Trip A, the route, today / this week / this month, the MPG now, the tank and range, the price
 with - / +), **Trips** (every trip grouped by day), **Calendar** (the month, each day's cost; a day opens its trips and
 routes), **Stats** (week / month / year as bars, the average a day, the totals against the same days of the period
-before), **Routes**, **Flaps**. The widget: Trip A, the route (or the last one), today and this week.
+before), **Fill-ups** (the tank now, since the last fill-up, every fill-up: gallons, price, money, MPG tank to tank),
+**Routes**, **Phone** (the code and QR for the phone, the sync's state), **Flaps**. The widget: Trip A, the route (or
+the last one), today and this week.
+
+A fill-up's money is an estimate (the gallons the gauge shows, about ±1 l, times the price in the app): set it from
+the receipt on the phone. MPG tank to tank is the odometer since the fill-up before over the gallons put in (right
+when the tank was filled up both times).
+
+## Phone and CRM sync
+
+Trips, routes, fill-ups and the car's "now" (Trip A, the route, the tank, the odometer) go to the owner's CRM page
+`https://crmka.ecom-course.online/tools/car-parts/trips/` every 2 minutes while driving and right after a trip, a
+fill-up, a route or a new price. The phone, paired once with the code (or the QR) on the **Phone** page, sees them
+there and can delete a record (it goes in the car too, with its miles and money out of the day), set a fill-up from
+the receipt and set the fuel price; the car takes those at its next sync.
+
+Apps on the MGU have no internet of their own: the sync goes through the YouTube app's service (**RideTube service
+0.6.1** or newer, MGU Store), which relays this app's requests to that one address only
+(`/run/jap-ridetube-d/fuellog.sock`, this app's uid only). Without it the Phone page says so and the records wait
+(nothing is lost). The car's only credential is a random key made on first run (`fuel/sync.json`).
 
 Where the numbers come from:
 - fuel: the engine unit's own fuel rate, read once a second while the engine runs (`22 5656` ml/s, else OBD `01 5E`,
@@ -28,8 +48,8 @@ Where the numbers come from:
 - odometer, tank and range: the cluster (KombiIF).
 
 Set the price in **Settings > Fuel price** (to the cent) or with - / + on the Dashboard, or pick it in the list
-*Fuel price per US gallon*. The book lives in the app's data folder (`fuel/`: `state.json`, `days.json`,
-`trips/YYYY-MM.json`, `routes.json`).
+*Fuel price per US gallon* (or on the phone). The book lives in the app's data folder (`fuel/`: `state.json`,
+`days.json`, `trips/YYYY-MM.json`, `routes.json`, `refuels.json`, `sync.json`).
 
 ## Flaps (in the background)
 
@@ -102,6 +122,14 @@ python3 tools/make_catalog.py                        # dist/release/: upload to 
 пересчитывается. Вкладки: Dashboard, Trips, Calendar (день открывается касанием), Stats, Routes, Flaps. Виджет:
 Trip A, маршрут, сегодня и неделя. Расход берётся из блока двигателя (раз в секунду, пока двигатель работает),
 расстояние из скорости машины.
+
+**Заправки** (вкладка Fill-ups) приложение находит само: уровень в баке стал выше прежнего на 5 л (1,3 галлона) и
+больше — записывает дату, сколько залито, сумму (оценка: литры по датчику × цена в приложении) и MPG от бака до бака.
+
+**Телефон** (вкладка Phone): всё синхронизируется со страницей `crmka.ecom-course.online/tools/car-parts/trips` —
+привязка кодом или QR с этой вкладки. С телефона можно смотреть поездки, заправки, маршруты и статистику, удалять
+записи (удаляются и в машине), вносить заправку по чеку и менять цену. Интернет — через службу YouTube из MGU Store
+(RideTube service 0.6.1 или новее): у приложений MGU своего интернета нет.
 
 В фоне, как Flap Cleaner 1.x, держит память блока двигателя чистой от кодов **13822A** и **138204** (нижние жалюзи
 радиатора): сразу после запуска пробует каждую секунду, пока не сотрёт (не дольше 5 минут), потом раз в минуту при

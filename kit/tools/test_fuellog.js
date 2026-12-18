@@ -31,6 +31,7 @@ const ok = (c, m) => { checks++; if (!c) { fails++; console.log('FAIL ' + m); } 
 const near = (a, b, tol) => Math.abs(a - b) <= (tol || 1e-6);
 const quiet = { info() {}, warn() {}, error() {} };
 const LOG = process.env.VERBOSE ? { info: console.log, warn: console.log, error: console.log } : quiet;
+const SYNC_WAIT = 100;
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'fuellog-'));
 const readJ = (f) => JSON.parse(fs.readFileSync(f, 'utf8'));
 
@@ -251,6 +252,170 @@ function drive(b, ms, kmh, lph, on, extra) {
         ok(near(fl.lph(1000), 4), 'fuel: the counter as a string');
     }
 
+    /* ---------- fill-ups from the tank's level (refuel.js) ---------- */
+    {
+        const { RefuelWatch, CONFIRM_MS } = require(path.join(APP, 'refuel.js'));
+        const dir = tmp(), b = book(dir, new Date(2026, 11, 10, 8, 0, 0).getTime());
+        b.L.setPrice(4 / L_PER_GAL);
+        let seen = [];
+        const w = new RefuelWatch({ ledger: b.L, log: LOG, onRefuel: (r, isNew) => seen.push([r.id, isNew]) });
+        /** the cluster's level every 10 s for ms */
+        const level = (lv, ms, odo, ww) => { for (let t = 0; t < ms; t += 10000) { b.clock.t += 10000; (ww || w).feed(b.clock.t, typeof lv === 'function' ? lv(t) : lv, odo); } };
+        level(0, 30000);
+        ok(!b.L.tankBase, 'refuel: a level of 0 (the cluster not ready) is no level');
+        level(30, 30000, 1000);
+        ok(b.L.tankBase && b.L.tankBase.level === 30, 'refuel: the level before, once 3 readings over 20 s (' + JSON.stringify(b.L.tankBase) + ')');
+        drive(b, 20 * 60000, 60, 6);
+        level(25, 70000, 1020);
+        ok(b.L.tankBase.level === 25 && b.L.refuels.length === 0, 'refuel: fuel used: the level before follows it down');
+        level((t) => (t === 20000 ? 40 : 25), 70000, 1020);
+        ok(b.L.refuels.length === 0 && b.L.tankBase.level === 25, 'refuel: one high reading (sloshing) is no fill-up');
+        level(26, 60000, 1020);
+        ok(b.L.refuels.length === 0, 'refuel: a rise under 5 l is no fill-up');
+        const kmBefore = b.L.fill.km;
+        ok(kmBefore > 15, 'refuel: the distance since the last fill-up counted (' + kmBefore.toFixed(1) + ' km)');
+        level(52, 30000, 1020);
+        ok(b.L.refuels.length === 0, 'refuel: a rise not yet confirmed');
+        level(52, CONFIRM_MS + 10000, 1020);
+        const f = b.L.refuels[0];
+        // (the level before stays 25: a rise of 1 l is no fill-up and the level before only follows the level down)
+        ok(f && f.before === 25 && f.after === 52 && f.l === 27, 'refuel: a fill-up 25 -> 52 l (' + JSON.stringify(f && { b: f.before, a: f.after, l: f.l }) + ')');
+        ok(f && near(f.cost, Math.round(27 * 4 / L_PER_GAL * 100) / 100, 0.001) && near(f.perL, 4 / L_PER_GAL, 1e-6), 'refuel: its money by the price set ($' + (f && f.cost) + ')');
+        ok(f && f.odo === 1020 && near(f.kmSince, kmBefore, 0.1) && f.prevAt === null && /^f\d+$/.test(f.id) && f.rv > 0, 'refuel: odometer, distance since, the first one, id, rv');
+        ok(b.L.fill.km === 0 && b.L.fill.l === 0, 'refuel: the count since the last fill-up starts again');
+        ok(seen.length === 1 && seen[0][1] === true, 'refuel: told once as new');
+        level(55, 60000, 1020);
+        ok(b.L.refuels.length === 1 && b.L.refuels[0].after === 55 && b.L.refuels[0].l === 30 && near(b.L.refuels[0].cost, Math.round(30 * 4 / L_PER_GAL * 100) / 100, 0.001),
+            'refuel: the level still rising within 10 min: the same fill-up grows (' + b.L.refuels[0].l + ' l)');
+        ok(seen.length === 2 && seen[1][1] === false, 'refuel: told as grown');
+        ok(fs.existsSync(path.join(dir, 'refuels.json')) && readJ(path.join(dir, 'refuels.json')).length === 1, 'refuel: refuels.json written');
+        // a restart (the fill-up made with the car off): the level before kept
+        b.clock.t += 15 * 60000;
+        drive(b, 30 * 60000, 80, 7);
+        level(46, 70000, 1060);
+        b.L.save(true);
+        const b2 = { L: new Ledger({ dir, now: () => b.clock.t, log: LOG }), clock: b.clock };
+        ok(b2.L.tankBase && b2.L.tankBase.level === 46 && b2.L.refuels.length === 1 && b2.L.fill.km > 30, 'refuel: the level before, the fill-ups, the distance since kept over a restart');
+        const w2 = new RefuelWatch({ ledger: b2.L, log: LOG });
+        b.clock.t += 3600000;
+        level(58, 120000, 1060, w2);
+        const g = b2.L.refuels[1];
+        ok(g && g.l === 12 && g.prevAt === b2.L.refuels[0].at && g.prevOdo === 1020 && g.kmSince > 30, 'refuel: after a restart a fill-up of 12 l, the one before named (' + JSON.stringify(g && { l: g.l, km: g.kmSince }) + ')');
+
+        /* the phone's changes: a receipt, deletes */
+        const r0 = b2.L.rev;
+        const e = b2.L.editRefuel(g.id, { l: 45.425, cost: 54.6, perL: 54.6 / 45.425, paid: true });
+        ok(e && e.l === 45.425 && e.cost === 54.6 && e.paid === true && e.rv === r0 + 1, 'ledger: a fill-up set from the receipt (and written again)');
+        const pd = b2.L.pending(r0, 100);
+        ok(pd.refuels.length === 1 && pd.refuels[0].id === g.id && pd.top === r0 + 1 && pd.trips.length === 0, 'ledger: only what was written since goes again');
+        ok(b2.L.deleteRecord('refuel', b2.L.refuels[0].id) && b2.L.refuels.length === 1 && b2.L.deleteRecord('refuel', 'f1') === false, 'ledger: a fill-up deleted (and an unknown one is nothing)');
+    }
+
+    /* ---------- the phone deleting a trip; what goes to the CRM ---------- */
+    {
+        const dir = tmp(), b = book(dir, new Date(2026, 11, 11, 23, 40, 0).getTime());
+        b.L.setPrice(4 / L_PER_GAL);
+        drive(b, 40 * 60000, 60, 6);                      // over midnight
+        const r1 = drive(b, END_MS + 60000, 0, 0, false);
+        drive(b, 10 * 60000, 50, 5);
+        drive(b, END_MS + 60000, 0, 0, false);
+        b.L.routeStart(); drive(b, 5 * 60000, 40, 5); const rt = b.L.routeStop();
+        b.L.save(true);
+        const tr = r1.ended;
+        ok(tr && tr.id === 't' + tr.start && tr.rv > 0, 'ledger: a trip has an id and rv');
+        const d1 = dayKey(tr.start), d2 = dayKey(tr.end);
+        ok(d1 !== d2, 'ledger: the trip ran over midnight');
+        const before1 = Object.assign({}, b.L.day(d1)), before2 = Object.assign({}, b.L.day(d2));
+        const all = b.L.pending(-1, 1000);
+        ok(all.trips.length === 2 && all.routes.length === 1 && all.routes[0].id === rt.id && all.top === b.L.rev && !all.more, 'ledger: everything pending at first (' + all.trips.length + ' trips)');
+        const two = b.L.pending(-1, 2);
+        ok(two.trips.length + two.routes.length === 2 && two.more && two.top < b.L.rev, 'ledger: pending in batches, oldest write first');
+        ok(b.L.pending(all.top, 1000).trips.length === 0 && b.L.pendingCount(all.top) === 0, 'ledger: nothing pending after the top');
+        ok(b.L.deleteRecord('trip', tr.id), 'ledger: the phone deleted a trip');
+        const a1 = b.L.day(d1), a2 = b.L.day(d2);
+        ok(near(before1.km - a1.km + before2.km - a2.km, tr.km, 0.01) && near(before1.cost - a1.cost + before2.cost - a2.cost, tr.cost, 0.001),
+            'ledger: its distance and money left its days (' + (before1.km - a1.km).toFixed(2) + ' + ' + (before2.km - a2.km).toFixed(2) + ' km)');
+        ok(a1.n === before1.n - 1 && a2.n === before2.n, 'ledger: its count from the day it started');
+        ok(a1.km >= 0 && a2.km >= 0 && a1.km < 1e-6, 'ledger: nothing below zero');
+        ok(!b.L.tripsOf(d1).some((x) => x.id === tr.id) && b.L.pending(-1, 1000).trips.length === 1, 'ledger: the trip gone from its month');
+        ok(b.L.deleteRecord('route', rt.id) && b.L.routeList().length === 0 && !b.L.route.last, 'ledger: a route deleted');
+        const b2 = new Ledger({ dir, now: () => b.clock.t, log: LOG });
+        ok(b2.pending(-1, 1000).trips.length === 1 && b2.routes.length === 0 && near(b2.day(d1).km, a1.km, 1e-6), 'ledger: the deletes kept over a restart');
+    }
+
+    /* ---------- sync.js against a made-up relay ---------- */
+    {
+        const net = require('net');
+        const { Sync } = require(path.join(APP, 'sync.js'));
+        const dir = tmp(), b = book(dir, Date.now() - 5 * 3600000);
+        b.L.setPrice(4 / L_PER_GAL);
+        drive(b, 10 * 60000, 60, 6); const t1 = drive(b, END_MS + 60000, 0, 0, false).ended;
+        drive(b, 10 * 60000, 60, 6); drive(b, END_MS + 60000, 0, 0, false);
+        b.L.addRefuel({ id: 'f' + b.clock.t, at: b.clock.t, before: 10, after: 50, l: 40, perL: b.L.perL, cost: 42.27, odo: 500, kmSince: 300, usedL: 30, prevAt: null, prevOdo: null });
+        const fid = b.L.refuels[0].id;
+        const sock = path.join(dir, 'relay.sock'), got = [];
+        let reply = () => ({ ok: true, cursor: 0, deleted: [], edits: [], price: null, phones: 0 }), status = 200;
+        const srv = net.createServer((c) => {
+            let buf = '';
+            c.setEncoding('utf8');
+            c.on('data', (d) => {
+                buf += d;
+                const i = buf.indexOf('\n');
+                if (i < 0) return;
+                const m = JSON.parse(buf.slice(0, i)), body = JSON.parse(m.body);
+                got.push(body);
+                c.write(JSON.stringify({ id: m.id, status, body: JSON.stringify(reply(body)) }) + '\n');
+            });
+        });
+        await new Promise((r) => srv.listen(sock, r));
+        let changes = 0;
+        const S = new Sync({ ledger: b.L, dir, log: LOG, version: '2.1.0', sock, state: () => ({ tank: 40 }), onChange: () => changes++ });
+        ok(/^[0-9a-f]{32}$/.test(S.s.key) && /^[A-Z2-9]{8}$/.test(S.pair) && S.pairText.length === 9 && S.pending() === 3, 'sync: a key, a code ' + S.pairText + ', 3 records waiting');
+        let r = await S.run(true);
+        const g0 = got[0];
+        ok(r === 'ok' && S.status === 'ok' && g0 && g0.a === 'sync' && g0.key === S.s.key && g0.pair === S.pair && g0.app === '2.1.0' && g0.state.tank === 40,
+            'sync: the first round (' + r + ')');
+        ok(g0.trips.length === 2 && g0.refuels.length === 1 && g0.routes.length === 0 && g0.trips[0].id === t1.id && g0.price.local === true, 'sync: the trips, the fill-up and the price sent');
+        ok(S.pending() === 0 && S.s.pushed === b.L.rev && S.s.priceAck === b.L.priceRev && changes >= 2, 'sync: nothing waiting after');
+        const saved = readJ(path.join(dir, 'sync.json'));
+        ok(saved.key === S.s.key && saved.pushed === S.s.pushed && saved.lastOk > 0, 'sync: sync.json kept');
+        // the phone: a trip deleted, a receipt, a price
+        reply = () => ({ ok: true, cursor: 7, deleted: [{ k: 'trip', id: t1.id }], edits: [{ k: 'refuel', id: fid, l: 37.85, cost: 45.5, perL: 45.5 / 37.85, paid: true }], price: { perL: 1.25 }, phones: 2 });
+        r = await S.run(true);
+        ok(r === 'ok' && got[1].trips.length === 0 && got[1].refuels.length === 0 && got[1].price.local === false && got[1].cursor === 0, 'sync: nothing new sent the second time');
+        ok(b.L.pending(-1, 100).trips.length === 1 && b.L.refuels[0].l === 37.85 && b.L.refuels[0].paid === true && near(b.L.perL, 1.25), 'sync: the phone\'s delete, receipt and price taken');
+        ok(S.s.cursor === 7 && S.phones === 2 && !(b.L.priceRev > S.s.priceAck), 'sync: the cursor, the phones; the phone\'s price not sent back as the car\'s');
+        // the receipt's fill-up goes back once (the server keeps the phone's figures)
+        reply = () => ({ ok: true, cursor: 7, phones: 2 });
+        await S.run(true);
+        ok(got[2].refuels.length === 1 && got[2].cursor === 7 && S.pending() === 0, 'sync: the edited fill-up once more, the cursor sent');
+        // a price set on the car before the phone's arrives: the car's wins
+        b.L.setPrice(4.2 / L_PER_GAL);
+        reply = () => ({ ok: true, cursor: 8, price: { perL: 1.1 }, phones: 2 });
+        await S.run(true);
+        ok(got[3].price.local === true && near(b.L.perL * L_PER_GAL, 4.2, 1e-4), 'sync: the car\'s own new price wins over the phone\'s older one (' + JSON.stringify(got[3].price) + ' ' + (b.L.perL * L_PER_GAL) + ')');
+        // the server says no / errs / is not there
+        reply = () => ({ ok: false, error: 'bad key' });
+        r = await S.run(true);
+        ok(r === 'error' && /bad key/.test(S.err) && S.s.cursor === 8, 'sync: refused: an error, nothing changed');
+        status = 502; reply = () => ({});
+        r = await S.run(true);
+        ok(r === 'error' && /502/.test(S.err), 'sync: a 502');
+        status = 200;
+        await new Promise((res) => srv.close(res));
+        r = await S.run(true);
+        ok(r === 'no-service' && S.nextAt - Date.now() > 4 * 60000, 'sync: no relay: "needs the YouTube service", again in 5 min (' + S.err + ')');
+        ok(S.tick(true) === null, 'sync: tick waits for its time');
+        S.kick(0);
+        const p = S.tick(true);
+        ok(p && typeof p.then === 'function', 'sync: kick(0): a round at the next tick');
+        await p;
+        const S2 = new Sync({ ledger: b.L, dir, log: LOG, sock });
+        ok(S2.s.key === S.s.key && S2.pair === S.pair && S2.s.cursor === 8, 'sync: the key and the code the same after a restart');
+        S2.newPair();
+        ok(S2.pair !== S.pair && readJ(path.join(dir, 'sync.json')).pair === S2.pair, 'sync: a new code');
+    }
+
     /* ---------- main.js: counting from the car's signals ---------- */
     {
         const sentDme = [];
@@ -275,7 +440,7 @@ function drive(b, ms, kmh, lph, on, extra) {
         const bg = {
             settings: { get: (k) => set[k], onChange(fn) { heard.push(fn); }, set(k, v) { set[k] = v; heard.forEach((fn) => fn(k, v)); } }, log: LOG, dataDir,
             signals: { watch: async (iface, inst, handlers, log, o) => { watches[iface] = handlers; opts[iface] = o; return { shutdown: async () => {} }; } },
-            timing: { tick: 20, settle: 5, sample: 25, fuelPoll: 25 },
+            timing: { tick: 20, settle: 5, sample: 25, fuelPoll: 25, sync: 20 },
         };
         const b = await impl.background(bg);
         const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -315,6 +480,11 @@ function drive(b, ms, kmh, lph, on, extra) {
         ok(near(b.ledger.perL * L_PER_GAL, 3.9, 1e-4), 'main: a price picked in the settings is the new price');
         bg.settings.set('gasPrice', 0);
         ok(near(b.ledger.perL * L_PER_GAL, 3.9, 1e-4), 'main: "as set on the screen" keeps it');
+        ok(b.sync && b.refuel && /^[A-Z2-9]{8}$/.test(b.sync.pair), 'main: the sync and the fill-ups watch');
+        ok(b.refuel.win.length >= 1 && b.refuel.win[b.refuel.win.length - 1].v === 41, 'main: the cluster\'s level feeds the fill-ups');
+        b.sync.kick(0);
+        await wait(SYNC_WAIT);
+        ok(b.sync.status === 'no-service' || b.sync.status === 'offline', 'main: a sync round ran, no relay here (' + b.sync.status + ')');
         b.ledger.save(true);
         ok(fs.existsSync(path.join(dataDir, 'fuel', 'state.json')) && fs.existsSync(path.join(dataDir, 'fuel', 'days.json')), 'main: state.json and days.json written');
 
@@ -330,8 +500,8 @@ function drive(b, ms, kmh, lph, on, extra) {
         b.ledger.routeStart();
         const st = { tab: 0, calMonth: { y: new Date().getFullYear(), m: new Date().getMonth() }, calDay: dayKey(Date.now()), statsKind: 'week', statsBack: 0, scroll: {}, scrollKey: null };
         const act = new Proxy({}, { get: () => () => {} });
-        const P = pages({ ledger: b.ledger, live: b.live, cleaner: b.cleaner, settings: bg.settings, act, st, U: units(bg.settings.get), next: b.next });
-        ok(TABS.length === 6, 'pages: six tabs');
+        const P = pages({ ledger: b.ledger, live: b.live, cleaner: b.cleaner, settings: bg.settings, act, st, U: units(bg.settings.get), next: b.next, sync: b.sync });
+        ok(TABS.length === 8 && TABS.indexOf('Fill-ups') === 4 && TABS.indexOf('Phone') === 6, 'pages: eight tabs');
         if (!t || !Canvas) ok(false, 'pages: no theme / canvas to draw with');
         else {
             ['week', 'month', 'year'].forEach((kind, j) => {
