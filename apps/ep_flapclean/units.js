@@ -10,6 +10,8 @@
  *   U.econ(km, l) -> '31.2' (or '--')   U.econU -> 'MPG'   U.money(x) -> '$16.03'
  *   U.price(perL) -> '$4.49'   U.priceU -> '/gal'   U.perUnit(perL) -> 4.49   U.fromUnit(4.49) -> per litre
  */
+const { parts } = require('./clock');
+
 const KM_PER_MI = 1.609344, L_PER_GAL = 3.785411784;
 
 const fix = (x, d) => (typeof x === 'number' && isFinite(x) ? x.toFixed(d) : '--');
@@ -73,13 +75,13 @@ const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', '
 const MONTHS_LONG = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 /** 12-hour time as the US cluster shows it: '6:02 PM'; h24: '18:02' */
 function hm(t, h24) {
-    const d = new Date(t), h = d.getHours(), m = pad(d.getMinutes());
+    const p = parts(t), h = p.h, m = pad(p.mi);
     if (h24) return pad(h) + ':' + m;
     return ((h + 11) % 12 + 1) + ':' + m + (h < 12 ? ' AM' : ' PM');
 }
 /** 'Wed, Dec 17' */
-function dayName(t) { const d = new Date(t); return DAYS[d.getDay()] + ', ' + MONTHS[d.getMonth()] + ' ' + d.getDate(); }
+function dayName(t) { const p = parts(t); return DAYS[p.wd] + ', ' + MONTHS[p.m] + ' ' + p.d; }
 /** 'Dec 17' */
-function shortDate(t) { const d = new Date(t); return MONTHS[d.getMonth()] + ' ' + d.getDate(); }
+function shortDate(t) { const p = parts(t); return MONTHS[p.m] + ' ' + p.d; }
 
 module.exports = { units, dur, clock3, hm, dayName, shortDate, grouped, DAYS, MONTHS, MONTHS_LONG, KM_PER_MI, L_PER_GAL };

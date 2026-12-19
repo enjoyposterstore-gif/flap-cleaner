@@ -33,6 +33,9 @@ class RefuelWatch {
         this.cand = null;               // { level, since }: a rise waiting for its confirmation
     }
 
+    /** The clock moved (clock.js): the readings so far no longer fit the next ones. */
+    restart() { this.win = []; this.cand = null; }
+
     /** the level now (the window's median), or null while the window is too short */
     level() {
         const w = this.win;

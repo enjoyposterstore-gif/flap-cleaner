@@ -23,10 +23,13 @@
  * Every record kept has an id ('t' / 'r' / 'f' + its start in ms) and rv, a number from one counter (rev) raised at
  * each write: sync.js sends what is newer than what the server took. The phone may delete a record or set a fill-up's
  * litres and money from the receipt (deleteRecord, editRefuel).
- * Every date is the car's local time (the kit sets TZ from the cluster's clock: kit/carclock.js).
+ * A trip that ran over midnight keeps its part of each day (parts: { 'YYYY-MM-DD': sums }).
+ * Every time is the true one and every date the car's local one (clock.js). What was written before the true time was
+ * known has no ck: adopt() moves it once; the ids stay, the CRM and the phone know the records by them.
  */
 const fs = require('fs');
 const path = require('path');
+const { parts, midnight } = require('./clock');
 
 const END_MS = 10 * 60000;
 const MAX_DT = 5000;
@@ -42,10 +45,13 @@ const DAY = 86400000;
 
 const isNum = (x) => typeof x === 'number' && isFinite(x);
 const pad = (n) => (n < 10 ? '0' : '') + n;
-const dayKey = (t) => { const d = new Date(t); return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()); };
+const keyOf = (y, m, d) => y + '-' + pad(m + 1) + '-' + pad(d);
+const dayKey = (t) => { const p = parts(t); return keyOf(p.y, p.m, p.d); };
 const monthKey = (t) => dayKey(t).slice(0, 7);
 /** 'YYYY-MM-DD' -> local midnight (ms) */
-const keyTime = (k) => new Date(Number(k.slice(0, 4)), Number(k.slice(5, 7)) - 1, Number(k.slice(8, 10))).getTime();
+const keyTime = (k) => midnight(Number(k.slice(0, 4)), Number(k.slice(5, 7)) - 1, Number(k.slice(8, 10)));
+/** the day n days from day k (a key in, a key out: no hours in between) */
+const keyPlus = (k, n) => { const d = new Date(Date.UTC(Number(k.slice(0, 4)), Number(k.slice(5, 7)) - 1, Number(k.slice(8, 10)) + n)); return keyOf(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()); };
 const round = (x, d) => Math.round(x * Math.pow(10, d)) / Math.pow(10, d);
 /** a record's id: its own, else (2.0.x) from its start */
 const idOf = (kind, r) => r.id || (kind === 'trip' ? 't' : kind === 'route' ? 'r' : 'f') + Math.round(r.start || r.at);
@@ -53,6 +59,12 @@ const blank = () => ({ km: 0, l: 0, cost: 0, driveMs: 0, idleMs: 0 });
 const SUMS = ['km', 'l', 'cost', 'driveMs', 'idleMs'];
 function add(a, d) { SUMS.forEach((k) => { a[k] = (a[k] || 0) + (d[k] || 0); }); return a; }
 const pick = (o) => { const r = {}; SUMS.forEach((k) => { r[k] = o && isNum(o[k]) ? o[k] : 0; }); return r; };
+
+const roundParts = (ps) => {
+    const out = {};
+    Object.keys(ps).forEach((k) => { const a = ps[k]; out[k] = { km: round(a.km, 6), l: round(a.l, 6), cost: round(a.cost, 6), driveMs: a.driveMs, idleMs: a.idleMs }; });
+    return out;
+};
 
 function readJson(file, fallback) {
     try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { return fallback; }
@@ -93,6 +105,7 @@ class Ledger {
         this.last = null;                                   // the last sample's time (not kept: a restart counts no gap)
         this.speedAt = 0;
         this.odoBase = null;
+        this.ck = s.ck === true;                            // the times here are true ones (adopt)
         this.ver = 0;
         this.dirty = false;
         this.savedAt = t0;
@@ -111,7 +124,7 @@ class Ledger {
         const dt = this.last === null ? 0 : now - this.last;
         this.last = now;
         if (!this.cur && (on || moving)) {
-            this.cur = Object.assign(blank(), { start: now, end: now, vmax: 0, noFuelMs: 0, odo0: isNum(x.odo) ? x.odo : null, odo1: null, tank0: isNum(x.tank) ? x.tank : null, tank1: null });
+            this.cur = Object.assign(blank(), { start: now, end: now, parts: {}, vmax: 0, noFuelMs: 0, odo0: isNum(x.odo) ? x.odo : null, odo1: null, tank0: isNum(x.tank) ? x.tank : null, tank1: null });
             this._day(now).n++;
             started = true;
             this.dirty = true;
@@ -137,15 +150,20 @@ class Ledger {
         add(this.tripA, d);
         add(this.fill, d);
         if (this.route.on) add(this.route, d);
-        if (this.cur) { add(this.cur, d); if (v > this.cur.vmax) this.cur.vmax = v; }
-        add(this._day(now), d);
+        const k = dayKey(now);
+        if (this.cur) {
+            add(this.cur, d);
+            if (v > this.cur.vmax) this.cur.vmax = v;
+            if (this.cur.parts) add(this.cur.parts[k] || (this.cur.parts[k] = blank()), d);
+        }
+        add(this._dayOf(k), d);
         this.ver++;
         this.dirty = true;
         return { started, ended };
     }
 
-    _day(t) {
-        const k = dayKey(t);
+    _day(t) { return this._dayOf(dayKey(t)); }
+    _dayOf(k) {
         return this.days[k] || (this.days[k] = Object.assign(blank(), { n: 0 }));
     }
 
@@ -163,6 +181,8 @@ class Ledger {
         }
         const tr = { id: 't' + Math.round(c.start), rv: ++this.rev, start: c.start, end: c.end, km: round(c.km, 3), l: round(c.l, 4), cost: round(c.cost, 4), driveMs: c.driveMs, idleMs: c.idleMs,
             vmax: round(c.vmax || 0, 1), noFuelMs: c.noFuelMs || 0, odo0: c.odo0, odo1: c.odo1, tank0: c.tank0, tank1: c.tank1 };
+        if (this.ck) tr.ck = 1;
+        if (c.parts && Object.keys(c.parts).length > 1) tr.parts = roundParts(c.parts);
         const k = monthKey(tr.start), list = this._month(k);
         list.push(tr);
         this._writeMonth(k);
@@ -177,6 +197,15 @@ class Ledger {
             this.months[k] = Array.isArray(l) ? l.filter((tr) => tr && isNum(tr.start) && isNum(tr.end)) : [];
         }
         return this.months[k];
+    }
+
+    /** Every month with driving (disk: or a trips file), the latest first. */
+    _monthKeys(disk) {
+        const months = {};
+        Object.keys(this.days).forEach((k) => { months[k.slice(0, 7)] = true; });
+        Object.keys(this.months).forEach((k) => { months[k] = true; });
+        if (disk) try { fs.readdirSync(this.tripsDir).forEach((f) => { const m = /^(\d{4}-\d\d)\.json$/.exec(f); if (m) months[m[1]] = true; }); } catch (e) { /* none */ }
+        return Object.keys(months).sort().reverse();
     }
 
     _writeMonth(k) {
@@ -195,7 +224,7 @@ class Ledger {
         this.dirty = false;
         this.savedAt = now;
         this._write(path.join(this.dir, 'state.json'), {
-            v: 1, tripA: this.tripA, route: this.route, cur: this.cur, perL: this.perL, prices: this.prices, flowK: this.flowK,
+            v: 1, ck: this.ck, tripA: this.tripA, route: this.route, cur: this.cur, perL: this.perL, prices: this.prices, flowK: this.flowK,
             odo: this.odo, tank: this.tank, range: this.range, rev: this.rev, priceRev: this.priceRev, fill: this.fill,
             tankBase: this.tankBase, refuelOpen: this.refuelOpen,
         });
@@ -245,7 +274,8 @@ class Ledger {
 
     routeStop() {
         if (!this.route.on) return null;
-        const r = this.route, rec = Object.assign({ id: 'r' + Math.round(r.start), rv: ++this.rev }, pick(r), { start: r.start, end: this.now(), n: r.count });
+        const r = this.route, rec = Object.assign({ id: 'r' + Math.round(r.start), rv: ++this.rev }, pick(r), { start: r.start, end: Math.max(r.start, this.now()), n: r.count });
+        if (this.ck) rec.ck = 1;
         SUMS.forEach((k) => { rec[k] = k === 'km' || k === 'l' || k === 'cost' ? round(rec[k], 4) : rec[k]; });
         this.routes.push(rec);
         while (this.routes.length > ROUTES_KEEP) this.routes.shift();
@@ -261,6 +291,7 @@ class Ledger {
     /** A new fill-up: kept, the fuel since the last one starts again. */
     addRefuel(rec) {
         rec.rv = ++this.rev;
+        if (this.ck) rec.ck = 1;
         this.refuels.push(rec);
         while (this.refuels.length > REFUELS_KEEP) this.refuels.shift();
         this.fill = blank();
@@ -288,16 +319,17 @@ class Ledger {
 
     /** The phone deleted a record: gone here too; a trip's totals leave its days. true when something went. */
     deleteRecord(kind, id) {
-        const t0 = Number(String(id).slice(1));
         let gone = false;
-        if (kind === 'trip' && isNum(t0)) {
-            const k = monthKey(t0), list = this._month(k), i = list.findIndex((tr) => idOf('trip', tr) === id);
-            if (i >= 0) {
+        if (kind === 'trip') {
+            // (looked for in every month: an id made before the true time was known names another moment)
+            gone = this._monthKeys(true).some((k) => {
+                const list = this._month(k), i = list.findIndex((tr) => idOf('trip', tr) === id);
+                if (i < 0) return false;
                 const tr = list.splice(i, 1)[0];
                 this._writeMonth(k);
                 this._unday(tr);
-                gone = true;
-            }
+                return true;
+            });
         } else if (kind === 'route') {
             const i = this.routes.findIndex((r) => idOf('route', r) === id);
             if (i >= 0) {
@@ -319,18 +351,107 @@ class Ledger {
         return gone;
     }
 
-    /** A trip's totals out of the days it ran in (shared by time where it crossed midnight), its count from its first. */
+    /** A trip's totals out of the days it ran in, its count from its first. */
     _unday(tr) {
-        const span = Math.max(1, tr.end - tr.start);
-        let a = tr.start;
-        while (a <= tr.end) {
-            const k = dayKey(a), next = keyTime(k) + DAY * 1.5, b = Math.min(tr.end, keyTime(dayKey(next)) - 1);
-            const share = (b - a + (b === tr.end ? 0 : 1)) / span, d = this.days[k];
-            if (d) SUMS.forEach((s) => { d[s] = Math.max(0, (d[s] || 0) - (tr[s] || 0) * (tr.end === tr.start ? 1 : share)); });
-            if (d && k === dayKey(tr.start) && d.n > 0) d.n--;
-            if (tr.end === tr.start) break;
-            a = b + 1;
+        this.split(tr).forEach((p, i) => {
+            const d = this.days[p.k];
+            if (!d) return;
+            SUMS.forEach((s) => { d[s] = Math.max(0, (d[s] || 0) - p[s]); });
+            if (i === 0 && d.n > 0) d.n--;
+        });
+    }
+
+    /**
+     * A trip by its days, the first one first: [{ k, start, end, km, l, cost, driveMs, idleMs }]. Over midnight: its own
+     * parts, else (written before 2.1.1) shared out by time.
+     */
+    split(tr) {
+        const out = [], span = Math.max(1, tr.end - tr.start), own = tr.parts && Object.keys(tr.parts).length > 0 ? tr.parts : null;
+        let a = tr.start, k = dayKey(a);
+        for (let i = 0; i < 400; i++) {
+            const next = keyTime(keyPlus(k, 1)), b = Math.min(next, tr.end), only = i === 0 && b >= tr.end;
+            const p = only ? pick(tr) : own ? pick(own[k]) : {};
+            if (!only && !own) SUMS.forEach((s) => { p[s] = (tr[s] || 0) * (b - a) / span; });
+            out.push(Object.assign(p, { k, start: a, end: b }));
+            if (next >= tr.end) break;
+            a = next; k = keyPlus(k, 1);
         }
+        return out;
+    }
+
+    /* ---------------- the true time (clock.js) ---------------- */
+
+    /**
+     * The true time became known: every time written by the head unit's own clock (no ck) moves by skew ms. shift: how
+     * far the local time of day moved by it (zone included): the days' totals were counted by that one, so they stay
+     * unless whole days were wrong. Interrupted, it goes on at the next start (each record has its own ck).
+     */
+    adopt(skew, shift) {
+        if (this.ck) return false;
+        const mv = (o, keys) => { keys.forEach((k) => { if (o && isNum(o[k])) o[k] += skew; }); return o; };
+        const days = Math.round((shift || 0) / DAY);
+        const reKey = (o) => { const out = {}; Object.keys(o).forEach((k) => { out[days ? keyPlus(k, days) : k] = o[k]; }); return out; };
+        let n = 0;
+        const one = (kind, r, keys) => {
+            if (!r || r.ck) return r;
+            r.id = idOf(kind, r);
+            mv(r, keys);
+            if (r.parts) r.parts = reKey(r.parts);
+            r.ck = 1;
+            n++;
+            return r;
+        };
+        // the trips: some may belong to another month now
+        const was = this._monthKeys(true), all = {};
+        was.forEach((m) => this._month(m).forEach((tr) => { const r = one('trip', tr, ['start', 'end']); all[r.id] = r; }));
+        const months = {};
+        Object.keys(all).forEach((id) => { const m = monthKey(all[id].start); (months[m] || (months[m] = [])).push(all[id]); });
+        was.forEach((m) => { if (!months[m]) months[m] = []; });
+        Object.keys(months).forEach((m) => { this.months[m] = months[m].sort((a, b) => a.start - b.start); });
+        // (the later months first: a trip moved on is in its new file before it leaves the old one)
+        Object.keys(months).sort().reverse().forEach((m) => this._writeMonth(m));
+        const last = this.route.last;
+        this.routes.forEach((r) => one('route', r, ['start', 'end']));
+        if (last) one('route', last, ['start', 'end']);
+        this._write(path.join(this.dir, 'routes.json'), this.routes);
+        this.refuels.forEach((r) => one('refuel', r, ['at', 'prevAt']));
+        this._writeRefuels();
+        mv(this.tripA, ['since']);
+        mv(this.tripA.prev, ['since', 'until']);
+        if (this.route.on) mv(this.route, ['start']);
+        mv(this.cur, ['start', 'end']);
+        if (this.cur && this.cur.parts) this.cur.parts = reKey(this.cur.parts);
+        mv(this.tankBase, ['at']);
+        mv(this.refuelOpen, ['until']);
+        this.prices.forEach((p) => mv(p, ['at']));
+        if (days) this.days = reKey(this.days);
+        this.last = null;
+        this.speedAt = this.speedAt ? this.speedAt + skew : 0;
+        this.ck = true;
+        this.ver++; this.dirty = true;
+        this.save(true);
+        this.log.info('fuel log: ' + n + ' records moved to the true time (' + (skew / 60000).toFixed(1) + ' min)' + (days ? ', the days by ' + days : ''));
+        return true;
+    }
+
+    /**
+     * The head unit's clock was set anew and clock.js followed by delta: the records stay (they were right), the trip
+     * going on keeps its length.
+     */
+    clockStep(delta) {
+        const now = this.now(), c = this.cur;
+        this.last = null;
+        this.speedAt = 0;
+        if (c) {
+            // its start from before the change is right, from after it moves: the one that fits how long it has run
+            const ran = c.driveMs + c.idleMs, a = now - c.start, b = a - delta;
+            if (b >= 0 && (a < 0 || Math.abs(b - ran) < Math.abs(a - ran))) c.start += delta;
+            if (Math.abs(now - c.end - delta) < Math.abs(now - c.end)) c.end += delta;
+            c.end = Math.max(c.start, Math.min(c.end, now));
+        }
+        if (this.refuelOpen) this.refuelOpen.until = Math.min(this.refuelOpen.until, now + END_MS);
+        this.ver++; this.dirty = true;
+        this.save(true);
     }
 
     /** The phone's receipt for a fill-up: its litres, money, price. */
@@ -349,10 +470,7 @@ class Ledger {
      */
     pending(since, n) {
         const all = [];
-        const months = {};
-        Object.keys(this.days).forEach((k) => { months[k.slice(0, 7)] = true; });
-        try { fs.readdirSync(this.tripsDir).forEach((f) => { const m = /^(\d{4}-\d\d)\.json$/.exec(f); if (m) months[m[1]] = true; }); } catch (e) { /* none */ }
-        Object.keys(months).forEach((m) => this._month(m).forEach((tr) => { if ((tr.rv || 0) > since) all.push(['trips', 'trip', tr]); }));
+        this._monthKeys(true).forEach((m) => this._month(m).forEach((tr) => { if ((tr.rv || 0) > since) all.push(['trips', 'trip', tr]); }));
         this.routes.forEach((r) => { if ((r.rv || 0) > since) all.push(['routes', 'route', r]); });
         this.refuels.forEach((r) => { if ((r.rv || 0) > since) all.push(['refuels', 'refuel', r]); });
         all.sort((a, b) => (a[2].rv || 0) - (b[2].rv || 0));
@@ -390,41 +508,51 @@ class Ledger {
      * -> { from, to (day keys), days: [day key ...], label parts }
      */
     period(kind, back, weekStart) {
-        const now = new Date(this.now());
-        let a, b;
+        const n = parts(this.now()), mon = (y, m) => { const d = new Date(Date.UTC(y, m, 1)); return keyOf(d.getUTCFullYear(), d.getUTCMonth(), 1); };
+        let from, to;
         if (kind === 'week') {
-            const ws = weekStart === 1 ? 1 : 0, off = (now.getDay() - ws + 7) % 7;
-            a = new Date(now.getFullYear(), now.getMonth(), now.getDate() - off - 7 * (back || 0));
-            b = new Date(a.getFullYear(), a.getMonth(), a.getDate() + 6);
+            const ws = weekStart === 1 ? 1 : 0;
+            from = keyPlus(keyOf(n.y, n.m, n.d), -((n.wd - ws + 7) % 7) - 7 * (back || 0));
+            to = keyPlus(from, 6);
         } else if (kind === 'month') {
-            a = new Date(now.getFullYear(), now.getMonth() - (back || 0), 1);
-            b = new Date(a.getFullYear(), a.getMonth() + 1, 0);
+            from = mon(n.y, n.m - (back || 0));
+            to = keyPlus(mon(n.y, n.m - (back || 0) + 1), -1);
         } else {
-            a = new Date(now.getFullYear() - (back || 0), 0, 1);
-            b = new Date(a.getFullYear(), 11, 31);
+            from = (n.y - (back || 0)) + '-01-01';
+            to = (n.y - (back || 0)) + '-12-31';
         }
         const days = [];
-        for (let d = new Date(a); d <= b; d = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1)) days.push(dayKey(d.getTime()));
-        return { kind, from: dayKey(a.getTime()), to: dayKey(b.getTime()), days, a: a.getTime(), b: b.getTime() };
+        for (let k = from; k <= to; k = keyPlus(k, 1)) days.push(k);
+        return { kind, from, to, days, a: keyTime(from), b: keyTime(to) };
     }
 
-    /** The trips of day k, newest first; the one going on (live: true) included when it started that day. */
+    /**
+     * A trip as the lists show it: itself, and for each day it went on into after midnight that day's part (carry: true,
+     * from: the trip's start). Newest first.
+     */
+    _rows(tr) {
+        const p = this.split(tr);
+        return p.slice(1).reverse().map((x, i) => Object.assign({ id: tr.id, carry: true, from: tr.start, live: !!tr.live && i === 0 }, x)).concat([tr]);
+    }
+
+    /** The trips of day k, newest first; the one going on (live: true) and the part after midnight of one before included. */
     tripsOf(k) {
-        const list = this._month(k.slice(0, 7)).filter((tr) => dayKey(tr.start) === k);
-        const out = list.slice().reverse();
-        if (this.cur && dayKey(this.cur.start) === k) out.unshift(Object.assign({ live: true }, this.cur));
+        const months = [keyPlus(k, -1).slice(0, 7), k.slice(0, 7)].filter((m, i, a) => a.indexOf(m) === i);
+        const list = [];
+        months.forEach((m) => this._month(m).forEach((tr) => { if (dayKey(tr.start) <= k && dayKey(tr.end) >= k) list.push(tr); }));
+        if (this.cur) list.push(Object.assign({ live: true }, this.cur));
+        const out = [];
+        list.reverse().forEach((tr) => this._rows(tr).forEach((r) => { if (dayKey(r.start) === k) out.push(r); }));
         return out;
     }
 
-    /** The latest trips, newest first (the one going on first): at most n, from the months with driving. */
+    /** The latest trips, newest first (the one going on first): at most n rows, from the months with driving. */
     recent(n) {
         const out = [];
-        if (this.cur) out.push(Object.assign({ live: true }, this.cur));
-        const months = {};
-        Object.keys(this.days).forEach((k) => { months[k.slice(0, 7)] = true; });
-        Object.keys(months).sort().reverse().some((m) => {
+        if (this.cur) out.push.apply(out, this._rows(Object.assign({ live: true }, this.cur)));
+        this._monthKeys().some((m) => {
             const l = this._month(m);
-            for (let i = l.length - 1; i >= 0 && out.length < n; i--) out.push(l[i]);
+            for (let i = l.length - 1; i >= 0 && out.length < n; i--) out.push.apply(out, this._rows(l[i]));
             return out.length >= n;
         });
         return out;
@@ -445,4 +573,4 @@ class Ledger {
     firstDay() { const k = Object.keys(this.days).sort()[0]; return k || null; }
 }
 
-module.exports = { Ledger, dayKey, monthKey, keyTime, blank, add, idOf, END_MS, MAX_DT, SAVE_MS, PRICE_PER_L, L_PER_GAL, DAY };
+module.exports = { Ledger, dayKey, monthKey, keyTime, keyPlus, blank, add, idOf, END_MS, MAX_DT, SAVE_MS, PRICE_PER_L, L_PER_GAL, DAY };

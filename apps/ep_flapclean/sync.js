@@ -9,8 +9,10 @@
  *
  * Each round (every SYNC_MS, soon after a trip, a fill-up, a route or a price; backing off while it fails):
  *   -> { a: 'sync', key, pair, app, cursor, state (now: Trip A, the route, tank...), price: { perL, local },
+ *        clock: { known, skew } (known: every time in it is the true one, clock.js; else the CRM moves them itself),
  *        trips / routes / refuels written after `pushed` (at most BATCH) }
- *   <- { cursor, deleted: [{k, id}], edits: [{k, id, l, cost, perL}], price: { perL } | null, phones, page }
+ *   <- { cursor, deleted: [{k, id}], edits: [{k, id, l, cost, perL}], price: { perL } | null, phones, page,
+ *        now, zone (the true time and California's hours, for clock.js) }
  * Kept in sync.json: key (32 hex, made once: the car's only password), pair (the code the phone types, 8 letters
  * and digits), cursor (the phone's last change applied), pushed (the last record rev the server took), the status.
  */
@@ -38,7 +40,7 @@ function newPair() {
 }
 
 class Sync {
-    /** o = { ledger, dir, log, version, state() (the snapshot for the phone), onChange, onPrice (the phone set one), sock, now, connect } */
+    /** o = { ledger, dir, log, version, state() (the snapshot for the phone), onChange, onPrice (the phone set one), clock (clock.js), sock, now (the head unit's clock: the rounds' pace), connect } */
     constructor(o) {
         this.L = o.ledger;
         this.file = path.join(o.dir, 'sync.json');
@@ -49,6 +51,7 @@ class Sync {
         this.onPrice = o.onPrice || null;
         this.sock = o.sock || SOCK;
         this.now = o.now || Date.now;
+        this.clock = o.clock || null;
         this.connect = o.connect || ((p) => net.connect(p));
         let s = {};
         try { s = JSON.parse(fs.readFileSync(this.file, 'utf8')) || {}; } catch (e) { /* first run */ }
@@ -94,6 +97,8 @@ class Sync {
 
     /** Called every few seconds: a round when it is time. engineOn: often while driving, less when parked. */
     tick(engineOn) {
+        // (the head unit's clock set back: not hours of waiting)
+        if (this.nextAt - this.now() > IDLE_MS + SOON_MS) this.nextAt = this.now();
         if (this.busy || this.now() < this.nextAt) return null;
         return this.run(engineOn);
     }
@@ -112,7 +117,8 @@ class Sync {
                 state: this.stateFn(), price: { perL: this.L.perL, local },
                 trips: p.trips, routes: p.routes, refuels: p.refuels,
             };
-            const res = await this.request(JSON.stringify(body));
+            if (this.clock) body.clock = { known: this.clock.known, skew: this.clock.skew };
+            const t0 = this.now(), res = await this.request(JSON.stringify(body)), t1 = this.now();
             if (res.status !== 200) throw Object.assign(new Error('server ' + res.status + ' ' + String(res.body || '').slice(0, 120)), { server: true });
             let r;
             try { r = JSON.parse(res.body); } catch (e) { throw Object.assign(new Error('server: not JSON'), { server: true }); }
@@ -120,7 +126,8 @@ class Sync {
             this.s.pushed = p.top;
             if (local) this.s.priceAck = priceRev;
             this.apply(r, local);
-            this.s.lastOk = this.now();
+            if (this.clock) this.clock.server(r.now, t0, t1, r.zone);
+            this.s.lastOk = this.clock ? this.clock.now() : this.now();
             this.s.phones = r.phones | 0;
             if (typeof r.page === 'string' && /^https:\/\//.test(r.page)) this.s.page = r.page;
             this._save();

@@ -21,6 +21,7 @@ const { Diag } = require('./kit/diag');
 const { watchCondition, watchPower } = require('./kit/condition');
 const { cardSheet } = require('./kit/sheet');
 const { Cleaner } = require('./cleaner');
+const { CarClock, parts, offsetMs } = require('./clock');
 const { Ledger, dayKey, L_PER_GAL } = require('./ledger');
 const { FuelSource } = require('./fuel');
 const { RefuelWatch } = require('./refuel');
@@ -135,27 +136,37 @@ async function background(bg) {
 
     /* ---------- the fuel book ---------- */
     const fuelDir = ensureDir(path.join(bg.dataDir, 'fuel'));
-    const ledger = new Ledger({ dir: fuelDir, log });
+    // the true time and the local days (clock.js): everything in the book; the fault cleaner and the speed keep the head
+    // unit's own clock, they only count seconds
+    const clock = new CarClock({ dir: fuelDir, log, sys: bg.sys });
+    const ledger = new Ledger({ dir: fuelDir, log, now: () => clock.now() });
+    // (known already and the book not moved yet: the app was stopped in between)
+    if (clock.known) ledger.adopt(clock.s.first ? clock.s.first.skew : clock.skew, clock.s.first ? clock.s.first.shift : 0);
     const fuel = new FuelSource({ getDiag, log, k: ledger.flowK });
     fuel.onK = (k) => { ledger.flowK = k; ledger.dirty = true; };
     /* ---------- the CRM and the phone (sync.js, through the YouTube service's internet) ---------- */
     const r1 = (x, d) => (typeof x === 'number' && isFinite(x) ? Math.round(x * Math.pow(10, d || 0)) / Math.pow(10, d || 0) : null);
     const sums = (a) => ({ km: r1(a.km, 2), l: r1(a.l, 3), cost: r1(a.cost, 2), driveMs: a.driveMs | 0, idleMs: a.idleMs | 0 });
+    const tripNow = (c) => {
+        const o = Object.assign({ start: c.start }, sums(c)), ks = Object.keys(c.parts || {});
+        if (ks.length > 1) { o.parts = {}; ks.forEach((k) => { o.parts[k] = sums(c.parts[k]); }); }
+        return o;
+    };
     /** what the phone shows as "in the car now" (and its units) */
     const snapshot = () => {
-        const now = Date.now(), a = ledger.tripA, rt = ledger.route;
+        const now = clock.now(), a = ledger.tripA, rt = ledger.route;
         return {
-            at: now, app: bg.spec && bg.spec.version, tz: new Date().getTimezoneOffset(),
+            at: now, app: bg.spec && bg.spec.version, tz: -Math.round(offsetMs(now) / 60000),
             units: { dist: settings.get('distUnit') || 'mi', vol: settings.get('volUnit') || 'gal', clock: settings.get('clock') || '12', weekStart: settings.get('weekStart') || 'sun' },
-            engine: engineOn() === true, speed: r1(speedNow(now), 1),
+            engine: engineOn() === true, speed: r1(speedNow(Date.now()), 1),
             tripA: Object.assign({ since: a.since }, sums(a)),
             route: rt.on ? Object.assign({ on: true, start: rt.start }, sums(rt)) : { on: false },
-            trip: ledger.cur ? Object.assign({ start: ledger.cur.start }, sums(ledger.cur)) : null,
+            trip: ledger.cur ? tripNow(ledger.cur) : null,
             today: sums(ledger.day(dayKey(now))), fill: sums(ledger.fill),
             tank: ledger.tank, range: ledger.range, odo: ledger.odo, perL: r1(ledger.perL, 6),
         };
     };
-    const sync = new Sync({ ledger, dir: fuelDir, log, version: bg.spec && bg.spec.version, state: snapshot,
+    const sync = new Sync({ ledger, clock, dir: fuelDir, log, version: bg.spec && bg.spec.version, state: snapshot,
         onPrice: (perL) => {
             log.info('fuel log: price $' + (perL * L_PER_GAL).toFixed(2) + '/gal from the phone');
             // the settings' list then says the price is the one set elsewhere
@@ -163,6 +174,12 @@ async function background(bg) {
         } });
     bgSync = sync;
     const refuel = new RefuelWatch({ ledger, log, onRefuel: (rec, isNew) => sync.kick(isNew ? 5000 : 60000) });
+    clock.onStep = (s) => {
+        if (s.first) ledger.adopt(s.skew, s.shift);
+        else { ledger.clockStep(s.delta); sync.kick(); }
+        refuel.restart();
+        cleaner.emit('change');
+    };
     // (snapshot: engineOn / speedNow below, asked only once the rounds run)
     setInterval(() => { Promise.resolve(sync.tick(engineOn() === true)).catch(() => {}); }, (bg.timing && bg.timing.sync) || SYNC_TICK_MS);
 
@@ -189,7 +206,7 @@ async function background(bg) {
         seen('speed', v);
         live.speed = raw * 0.015625; live.speedAt = Date.now();
     } });
-    watchIt(KOMBI, { statusRangeTankStatus: (v) => {
+    watchIt(KOMBI, { statusShowTimeDate: (v) => { if (v) { seen('clock', v); clock.kombi(v); } }, statusRangeTankStatus: (v) => {
         if (!v) return;
         seen('tank / odometer', v);
         const odo = numOf(v.mileageKilometre), tank = numOf(v.fluidLevelFuelTank), range = numOf(v.range);
@@ -197,7 +214,7 @@ async function background(bg) {
         if (tank !== null && tank < 255) live.tank = tank;
         if (range !== null && range < 4095) live.range = range;
         // a fill-up: the level risen against the one before (refuel.js)
-        if (tank !== null) refuel.feed(Date.now(), tank, live.odo);
+        if (tank !== null) refuel.feed(clock.now(), tank, live.odo);
     } }, { pollMs: 10000 });
     /** the engine: its own status, else the car's state (8 starting, 10 driving); undefined: not known */
     const engineOn = () => {
@@ -219,7 +236,7 @@ async function background(bg) {
             const U = units(settings.get.bind(settings)), e = U.econN(v, f.lph) === null ? (U.econU === 'MPG' ? 99 : 0) : U.econN(v, f.lph);
             live.econ = live.econ === null ? e : live.econ + (e - live.econ) * 0.18;
         } else live.econ = null;
-        const r = ledger.feed(now, { speed: v, lph: f.lph, on: !!on, odo: live.odo, tank: live.tank, range: live.range });
+        const r = ledger.feed(clock.now(), { speed: v, lph: f.lph, on: !!on, odo: live.odo, tank: live.tank, range: live.range });
         if (r.started) log.info('fuel log: a trip started' + (live.odo !== null ? ' at ' + live.odo + ' km' : '') + ', fuel from ' + (f.src || 'nothing yet'));
         if (r.ended) { log.info('fuel log: a trip ended: ' + r.ended.km.toFixed(1) + ' km, ' + r.ended.l.toFixed(2) + ' l, ' + r.ended.cost.toFixed(2) + ' $'); sync.kick(); }
         ledger.save(false);
@@ -235,7 +252,7 @@ async function background(bg) {
     // the head unit going to sleep ends the app: what was counted is kept
     process.on('exit', () => { try { ledger.save(true); } catch (e) { /* nothing more to do */ } });
     log.info('fuel log: running in the background; flaps every ' + settings.get('interval') + ' min' + (burst.on ? ', every second until cleared first' : '') + (auto() ? '' : ' (automatic checks off)'));
-    return { cleaner, car, ignition, next, burst, ledger, fuel, live, engineOn, sync, refuel };
+    return { cleaner, car, ignition, next, burst, ledger, fuel, live, engineOn, sync, refuel, clock };
 }
 function ensureDir(d) { try { require('fs').mkdirSync(d); } catch (e) { /* there already */ } return d; }
 
@@ -244,7 +261,7 @@ mgu.run({
     async start(ctx) {
         const { ui, settings, log } = ctx;
         const bgd = ctx.background || await background(ctx);
-        const { cleaner, ledger, live, sync } = bgd;
+        const { cleaner, ledger, live, sync, clock } = bgd;
         const U = units(settings.get.bind(settings));
         let version = 0, loop = null;
         const changed = () => { version++; if (loop) loop.kick(); };
@@ -253,8 +270,8 @@ mgu.run({
         settings.onChange(() => changed());
 
         /* ---------- what the page shows ---------- */
-        const now0 = new Date();
-        const st = { tab: 0, calMonth: { y: now0.getFullYear(), m: now0.getMonth() }, calDay: dayKey(Date.now()), statsKind: 'week', statsBack: 0, scroll: {}, scrollKey: null };
+        const now0 = parts(clock.now());
+        const st = { tab: 0, calMonth: { y: now0.y, m: now0.m }, calDay: dayKey(clock.now()), today: dayKey(clock.now()), statsKind: 'week', statsBack: 0, scroll: {}, scrollKey: null };
         const priceStep = (d) => {
             const p = Math.max(0.01, Math.round((U.perUnit(ledger.perL) + d) * 100) / 100);
             ledger.setPrice(U.fromUnit(p));
@@ -274,7 +291,7 @@ mgu.run({
             },
             price: priceStep,
             month: (d) => { const m = st.calMonth.m + d; st.calMonth = { y: st.calMonth.y + Math.floor(m / 12), m: ((m % 12) + 12) % 12 }; st.scroll.day = { y: 0, max: 0 }; changed(); },
-            today: () => { const d = new Date(); st.calMonth = { y: d.getFullYear(), m: d.getMonth() }; st.calDay = dayKey(Date.now()); changed(); },
+            today: () => { const d = parts(clock.now()); st.calMonth = { y: d.y, m: d.m }; st.calDay = dayKey(clock.now()); changed(); },
             pickDay: (k) => { st.calDay = k; st.scroll.day = { y: 0, max: 0 }; changed(); },
             stats: (k) => { st.statsKind = k; st.statsBack = 0; changed(); },
             statsBack: (d) => { st.statsBack = Math.max(0, st.statsBack + d); changed(); },
@@ -283,7 +300,7 @@ mgu.run({
             syncNow: () => { sync.kick(0); Promise.resolve(sync.tick(bgd.engineOn() === true)).catch(() => {}); changed(); },
             newPair: () => { sync.newPair(); log.info('fuel log: a new code for the phone'); changed(); },
         };
-        const P = pages({ ledger, live, cleaner, settings, act, st, U, next: bgd.next, sync });
+        const P = pages({ ledger, live, cleaner, settings, act, st, U, next: bgd.next, sync, clock });
         const TAB = (name) => P.TABS.indexOf(name);
 
         // the HMI bar's buttons (where the HMI draws the bar): the next page, the route, the flaps
@@ -325,7 +342,7 @@ mgu.run({
                     title: 'Fuel price',
                     heading: 'Fuel price',
                     subtitle: () => U.price(ledger.perL) + ' ' + U.priceU.slice(1) + '  ·  counts from now on, what was spent stays',
-                    rows: () => [['Price', U.price(ledger.perL) + U.priceU], ['Trip A so far', U.money(ledger.tripA.cost)], ['Today', U.money(ledger.day(dayKey(Date.now())).cost)]],
+                    rows: () => [['Price', U.price(ledger.perL) + U.priceU], ['Trip A so far', U.money(ledger.tripA.cost)], ['Today', U.money(ledger.day(dayKey(clock.now())).cost)]],
                     actions: [
                         { label: '-0.10', run: () => priceStep(-0.10) }, { label: '-0.01', run: () => priceStep(-0.01) },
                         { label: '+0.01', run: () => priceStep(0.01) }, { label: '+0.10', run: () => priceStep(0.10), primary: true },
@@ -357,6 +374,9 @@ mgu.run({
             // live numbers move with the fuel book and the clock; otherwise only changes are drawn
             if (!force && drawn === version && sec === lastSec && ledger.ver === lastLv && !glide && !cleaner.busy) return;
             drawn = version; lastSec = sec; lastLv = ledger.ver;
+            // a new day: the calendar goes on to it when it stood on the day before
+            const k = dayKey(clock.now());
+            if (k !== st.today) { const was = st.today; st.today = k; if (st.calDay === was) { const d = parts(clock.now()); st.calDay = k; st.calMonth = { y: d.y, m: d.m }; } }
             const t = ctx.theme();
             const cv = ctx.canvas(W, H).clear(t.bg);
             glide = P.draw(cv, t);
@@ -379,11 +399,11 @@ mgu.run({
         const wcan = {}, wtext = {};
         function widgetCells(inst) {
             const small = !inst.big, a = ledger.tripA, r = ledger.route, ws = settings.get('weekStart') === 'mon' ? 1 : 0, wk = ledger.period('week', 0, ws);
-            const today = ledger.day(dayKey(Date.now())), week = ledger.sum(wk.from, wk.to), z = r.on ? r : r.last;
+            const today = ledger.day(dayKey(clock.now())), week = ledger.sum(wk.from, wk.to), z = r.on ? r : r.last;
             const cells = {
                 Title: [small ? 'Fuel Log' : '', 'Text'],
                 TextRecordings: [small ? 'Trip A ' + U.dist(a.km) + ' ' + U.distU + ' · ' + U.money(a.cost) : '', 'Text'],
-                TextCam: [small ? (r.on ? 'Route ' + U.dist(r.km) + ' ' + U.distU + ' · ' + U.money(r.cost) + ' · ' + clock3(Date.now() - r.start) : z ? 'Last route ' + U.money(z.cost) : 'Route ready') : '', 'Text'],
+                TextCam: [small ? (r.on ? 'Route ' + U.dist(r.km) + ' ' + U.distU + ' · ' + U.money(r.cost) + ' · ' + clock3(clock.now() - r.start) : z ? 'Last route ' + U.money(z.cost) : 'Route ready') : '', 'Text'],
                 ProgressbarVisible: [false, 'Bool'],
                 TimeElapsed: [small ? 'Today ' + U.money(today.cost) : '', 'Text'],
                 TimeRemaining: [small ? 'Week ' + U.money(week.cost) : '', 'Text'],
@@ -412,7 +432,7 @@ mgu.run({
             const BOX_W = 314, BOX_H = 152, yTop = Math.max(y0, Math.round(h * 0.27));
             const s = Math.min(1, iw / BOX_W, (y1 - yTop) / BOX_H), top = y1 - Math.round(BOX_H * s);
             const Y = (q) => top + q * s, F = (q) => q * s;
-            const a = ledger.tripA, r = ledger.route, now = Date.now(), RED = t.sel || t.crit;
+            const a = ledger.tripA, r = ledger.route, now = clock.now(), RED = t.sel || t.crit;
             const WHITE = '#ffffff', LBL = withAlpha('#ffffff', 0.92), SUB = '#ccd4df', BLUE = t.accent2 || M_BLUE;
             const ws = settings.get('weekStart') === 'mon' ? 1 : 0, wk = ledger.period('week', 0, ws);
             const card = (yy, name, z, hot, dimmed, extra) => {

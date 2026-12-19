@@ -8,7 +8,8 @@
  */
 const { withAlpha } = require('./kit/canvas');
 const G = require('./kit/gauges');
-const { dayKey, keyTime } = require('./ledger');
+const { dayKey, keyTime, keyPlus } = require('./ledger');
+const { parts, midnight } = require('./clock');
 const { dur, clock3, hm, dayName, shortDate, DAYS, MONTHS, MONTHS_LONG } = require('./units');
 const { CODES, TEXTS } = require('./cleaner');
 const qr = require('./kit/qr');
@@ -23,6 +24,9 @@ const LBL = { font: 'bold', spacing: 1.2 };
 function pages(env) {
     const { ledger, live, cleaner, settings, act, st, sync } = env;
     const U = env.U;
+    // the true time (clock.js); sys: the head unit's own, for the fault cleaner's countdowns
+    const now_ = () => (env.clock ? env.clock.now() : Date.now());
+    const fromSys = (ts) => (env.clock ? env.clock.fromSys(ts) : ts);
     const h24 = () => settings.get('clock') === '24';
     const time = (t) => hm(t, h24());
     const red = (t) => t.sel || t.crit;
@@ -96,11 +100,11 @@ function pages(env) {
 
     /* ---------------- Dashboard ---------------- */
     function dashboard(cv, t) {
-        const now = Date.now(), bottom = G.pageBottom(cv);
+        const now = now_(), bottom = G.pageBottom(cv);
         // Trip A
         {
             const p = G.panel(cv, t, 24, 50, 492, 462, 'Trip A'), a = ledger.tripA, y = p.y, x = p.x;
-            cv.text('since ' + shortDate(a.since) + ', ' + new Date(a.since).getFullYear(), x + p.w - 20, y + 40, 18, t.dim, { align: 'right' });
+            cv.text('since ' + shortDate(a.since) + ', ' + parts(a.since).y, x + p.w - 20, y + 40, 18, t.dim, { align: 'right' });
             num(cv, t, U.dist(a.km), x + 22, y + 150, 92, { unit: U.distU, unitSize: 30 });
             const cw = (p.w - 44) / 3;
             metric(cv, t, x + 22, y + 196, 'Fuel', U.vol(a.l), U.volU);
@@ -199,8 +203,9 @@ function pages(env) {
         const live = tr.live, c = live ? t.text : t.text;
         const span = time(tr.start) + ' – ' + (live ? 'now' : time(tr.end));
         cv.text(span, x + 20, y + 30, 22, c, { font: 'bold' });
-        cv.text(dur(tr.end - tr.start) + (tr.idleMs > 60000 ? '  ·  idle ' + dur(tr.idleMs) : '') + (o && o.date ? '  ·  ' + dayName(tr.start) : ''), x + 20, y + 54, 16, t.dim);
-        if (live) pillTxt(cv, t, x + 330, y + 12, o && o.tag ? o.tag : 'Live', red(t), { size: 14 });
+        if (tr.carry) pillTxt(cv, t, x + 330, y + 12, live ? 'Live · after midnight' : 'After midnight', live ? red(t) : t.accent2 || M_BLUE, { size: 14 });
+        cv.text((tr.carry ? 'trip since ' + time(tr.from) + '  ·  ' : '') + dur(tr.end - tr.start) + (tr.idleMs > 60000 ? '  ·  idle ' + dur(tr.idleMs) : '') + (o && o.date ? '  ·  ' + dayName(tr.start) : ''), x + 20, y + 54, 16, t.dim);
+        if (tr.carry) { /* its own word above */ } else if (live) pillTxt(cv, t, x + 330, y + 12, o && o.tag ? o.tag : 'Live', red(t), { size: 14 });
         else if (o && o.tag) pillTxt(cv, t, x + 330, y + 12, o.tag, t.accent2 || M_BLUE, { size: 14 });
         const cols = [[x + w * 0.50, U.dist(tr.km), U.distU], [x + w * 0.64, U.vol(tr.l), U.volU], [x + w * 0.79, U.econ(tr.km, tr.l), U.econU === 'MPG' ? 'MPG' : '']];
         cols.forEach((cc) => num(cv, t, cc[1], cc[0], y + 40, 26, { align: 'right', unit: cc[2], unitSize: 16 }));
@@ -208,7 +213,7 @@ function pages(env) {
     }
     function trips(cv, t) {
         const p = G.panel(cv, t, 24, 50, 1552, 462, 'Trips');
-        const m30 = ledger.sum(dayKey(Date.now() - 29 * 86400000), dayKey(Date.now()));
+        const m30 = ledger.sum(keyPlus(dayKey(now_()), -29), dayKey(now_()));
         cv.text('Last 30 days:  ' + m30.n + ' trips  ·  ' + U.dist(m30.km) + ' ' + U.distU + '  ·  ' + U.vol(m30.l) + ' ' + U.volU + '  ·  ' + U.money(m30.cost),
             p.x + p.w - 20, p.y + 40, 20, t.dim, { align: 'right' });
         const list = ledger.recent(300);
@@ -249,8 +254,8 @@ function pages(env) {
 
     /* ---------------- Calendar ---------------- */
     function calendar(cv, t) {
-        const now = Date.now(), cm = st.calMonth, ws = settings.get('weekStart') === 'mon' ? 1 : 0;
-        const first = new Date(cm.y, cm.m, 1), ndays = new Date(cm.y, cm.m + 1, 0).getDate();
+        const now = now_(), cm = st.calMonth, ws = settings.get('weekStart') === 'mon' ? 1 : 0;
+        const firstWd = parts(midnight(cm.y, cm.m, 1)).wd, ndays = new Date(Date.UTC(cm.y, cm.m + 1, 0)).getUTCDate();
         const p = G.panel(cv, t, 24, 50, 900, 462, MONTHS_LONG[cm.m] + ' ' + cm.y), x = p.x, y = p.y;
         const mk = cm.y + '-' + (cm.m < 9 ? '0' : '') + (cm.m + 1);
         const tot = ledger.sum(mk + '-01', mk + '-31');
@@ -262,12 +267,12 @@ function pages(env) {
         }
         cv.text(U.money(tot.cost) + '  ·  ' + U.dist(tot.km, 0) + ' ' + U.distU, x + 300, y + 40, 22, tot.cost > 0 ? t.text : t.dim, { font: 'bold' });
         // the grid
-        const gx = x + 18, gw = p.w - 36, cw = gw / 7, gy = y + 92, rowsN = Math.ceil(((first.getDay() - ws + 7) % 7 + ndays) / 7);
+        const gx = x + 18, gw = p.w - 36, cw = gw / 7, gy = y + 92, rowsN = Math.ceil(((firstWd - ws + 7) % 7 + ndays) / 7);
         const ch = Math.min(64, (p.y + p.h - 12 - gy) / rowsN);
         for (let i = 0; i < 7; i++) label(cv, t, DAYS[(i + ws) % 7], gx + i * cw + cw / 2, y + 80, { size: 14, align: 'center', color: (i + ws) % 7 === 0 || (i + ws) % 7 === 6 ? withAlpha(t.dim, 0.7) : t.dim });
         let max = 0;
         for (let d = 1; d <= ndays; d++) max = Math.max(max, ledger.day(mk + '-' + (d < 10 ? '0' : '') + d).cost);
-        const todayK = dayKey(now), off = (first.getDay() - ws + 7) % 7;
+        const todayK = dayKey(now), off = (firstWd - ws + 7) % 7;
         for (let d = 1; d <= ndays; d++) {
             const k = mk + '-' + (d < 10 ? '0' : '') + d, di = off + d - 1, cx = gx + (di % 7) * cw, cy = gy + Math.floor(di / 7) * ch;
             const tot1 = ledger.day(k), r = max > 0 ? tot1.cost / max : 0, future = k > todayK, sel = k === st.calDay;
@@ -304,6 +309,7 @@ function pages(env) {
                 cv.text(span, qx + 20, y + 28, 20, t.text, { font: 'bold' });
                 cv.text(dur(tr.end - tr.start) + '  ·  ' + U.dist(tr.km) + ' ' + U.distU + '  ·  ' + U.vol(tr.l) + ' ' + U.volU, qx + 20, y + 52, 16, t.dim);
                 if (it.route) pillTxt(cv, t, qx + 290, y + 8, tr.live ? 'Route · rec' : 'Route', t.accent2 || M_BLUE, { size: 13 });
+                else if (tr.carry) pillTxt(cv, t, qx + 290, y + 8, tr.live ? 'Live · since ' + time(tr.from) : 'Trip since ' + time(tr.from), tr.live ? red(t) : t.accent2 || M_BLUE, { size: 13 });
                 else if (tr.live) pillTxt(cv, t, qx + 290, y + 8, 'Live', red(t), { size: 13 });
                 num(cv, t, U.money(tr.cost), qx + qw - 24, y + 38, 26, { align: 'right' });
                 rule(cv, qx + 20, y + 61, qw - 40, 0.06);
@@ -315,7 +321,7 @@ function pages(env) {
     function stats(cv, t) {
         const kind = st.statsKind, back = st.statsBack, ws = settings.get('weekStart') === 'mon' ? 1 : 0;
         const per = ledger.period(kind, back, ws), prev = ledger.period(kind, back + 1, ws);
-        const title = kind === 'week' ? shortDate(per.a) + ' – ' + shortDate(per.b) : kind === 'month' ? MONTHS_LONG[new Date(per.a).getMonth()] + ' ' + new Date(per.a).getFullYear() : String(new Date(per.a).getFullYear());
+        const title = kind === 'week' ? shortDate(per.a) + ' – ' + shortDate(per.b) : kind === 'month' ? MONTHS_LONG[parts(per.a).m] + ' ' + parts(per.a).y : String(parts(per.a).y);
         const p = G.panel(cv, t, 24, 50, 1040, 462, title), x = p.x, y = p.y;
         if (cv.own) {
             G.segment(cv, t, x + p.w - 20 - 330 - 136, y + 10, 330, 42, [
@@ -327,16 +333,16 @@ function pages(env) {
             G.button(cv, t, x + p.w - 20 - 56 - 64, y + 10, 56, 42, '<', () => act.statsBack(1), { key: 'stPrev' });
         }
         // bars: a day each (week, month), a month each (year)
-        const todayK = dayKey(Date.now());
+        const todayK = dayKey(now_());
         let bars;
         if (kind === 'year') {
-            const yy = new Date(per.a).getFullYear();
+            const yy = parts(per.a).y;
             bars = MONTHS.map((mn, i) => {
                 const mk = yy + '-' + (i < 9 ? '0' : '') + (i + 1), s = ledger.sum(mk + '-01', mk + '-31');
                 return { label: mn, v: s.cost, now: todayK.slice(0, 7) === mk, future: mk > todayK.slice(0, 7) };
             });
         } else {
-            bars = per.days.map((k, i) => ({ label: kind === 'week' ? DAYS[new Date(keyTime(k)).getDay()] : (i % 5 === 0 || i === per.days.length - 1 ? String(i + 1) : ''),
+            bars = per.days.map((k, i) => ({ label: kind === 'week' ? DAYS[parts(keyTime(k)).wd] : (i % 5 === 0 || i === per.days.length - 1 ? String(i + 1) : ''),
                 v: ledger.day(k).cost, now: k === todayK, future: k > todayK }));
         }
         const cx = x + 70, cw = p.w - 100, cy = y + 96, chh = p.y + p.h - 50 - cy;
@@ -380,7 +386,7 @@ function pages(env) {
             ['Fuel', U.vol(s.l) + ' ' + U.volU],
             [U.econU === 'MPG' ? 'Economy' : 'Average', U.econ(s.km, s.l) + ' ' + U.econU],
             ['Cost per ' + U.distU, U.perDist(s.cost, s.km)],
-            [kind === 'year' ? 'Per month' : 'Per day', kind === 'year' ? U.money(s.cost / Math.max(1, new Date(Math.min(Date.now(), per.b)).getMonth() + 1)) : U.money(s.cost / elapsed)],
+            [kind === 'year' ? 'Per month' : 'Per day', kind === 'year' ? U.money(s.cost / Math.max(1, parts(Math.min(now_(), per.b)).m + 1)) : U.money(s.cost / elapsed)],
             ['Trips  ·  driving', s.n + '  ·  ' + dur(s.driveMs)],
         ];
         lines.forEach((ln, i) => {
@@ -409,7 +415,7 @@ function pages(env) {
                 if (y + 70 < top || y > bottom) return;
                 if (r.live) cv.fillRect(x + 8, y + 4, w - 16, 62, withAlpha(red(t), 0.08));
                 cv.text('#' + (r.n || '') + '   ' + dayName(r.start), x + 20, y + 30, 22, t.text, { font: 'bold' });
-                cv.text(time(r.start) + ' – ' + (r.live ? 'now' : time(r.end) + (dayKey(r.end) !== dayKey(r.start) ? ' ' + shortDate(r.end) : '')) + '  ·  ' + (r.live ? clock3(Date.now() - r.start) : dur(r.end - r.start))
+                cv.text(time(r.start) + ' – ' + (r.live ? 'now' : time(r.end) + (dayKey(r.end) !== dayKey(r.start) ? ' ' + shortDate(r.end) : '')) + '  ·  ' + (r.live ? clock3(now_() - r.start) : dur(r.end - r.start))
                     + '  ·  driving ' + dur(r.driveMs), x + 20, y + 56, 16, t.dim);
                 if (r.live) pillTxt(cv, t, x + 420, y + 12, 'Rec', red(t), { size: 14 });
                 const cols = [[x + w * 0.50, U.dist(r.km), U.distU], [x + w * 0.64, U.vol(r.l), U.volU], [x + w * 0.79, U.econ(r.km, r.l), U.econU === 'MPG' ? 'MPG' : '']];
@@ -485,10 +491,10 @@ function pages(env) {
     };
     const ago = (ts) => {
         if (!ts) return 'never';
-        const s = Math.max(0, Math.round((Date.now() - ts) / 1000));
+        const s = Math.max(0, Math.round((now_() - ts) / 1000));
         if (s < 60) return 'just now';
         if (s < 3600) return Math.round(s / 60) + ' min ago';
-        if (dayKey(ts) === dayKey(Date.now())) return 'today ' + time(ts);
+        if (dayKey(ts) === dayKey(now_())) return 'today ' + time(ts);
         return dayName(ts) + ', ' + time(ts);
     };
     let qrMemo = null;
@@ -558,7 +564,7 @@ function pages(env) {
         noanswer: 'No answer', nolink: 'No diagnostic link', error: 'Error', stopped: 'Stopped',
     };
     const HOW = { unit: ' (engine unit memory)', all: ' (every unit)' };
-    function clockOf(ts) { return dayKey(ts) === dayKey(Date.now()) ? time(ts) : shortDate(ts) + ' ' + time(ts); }
+    function clockOf(sysTs) { const ts = fromSys(sysTs); return dayKey(ts) === dayKey(now_()) ? time(ts) : shortDate(ts) + ' ' + time(ts); }
     function resultText(r) {
         if (!r) return '';
         let s = RESULT[r.result] || r.result;
@@ -641,7 +647,7 @@ function pages(env) {
         DRAW[st.tab](cv, t);
         const fw = flapsWord(), r = ledger.route;
         G.frame(cv, t, TABS, st.tab, [
-            r.on ? { text: 'Route ' + clock3(Date.now() - r.start), color: t.crit } : null,
+            r.on ? { text: 'Route ' + clock3(now_() - r.start), color: t.crit } : null,
             { text: fw[0], color: fw[1] === 'ok' ? GO : fw[1] },
         ]);
         return gliding;

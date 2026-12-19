@@ -24,6 +24,7 @@ Module._load = function (req, parent, isMain) {
 };
 const { Ledger, dayKey, END_MS, PRICE_PER_L, L_PER_GAL } = require(path.join(APP, 'ledger.js'));
 const { FuelSource, Flow } = require(path.join(APP, 'fuel.js'));
+const monthKeyOf = (t) => new Date(t - 8 * 3600000 + 37582000).toISOString().slice(0, 7);
 const { units, dur, clock3, hm } = require(path.join(APP, 'units.js'));
 
 let checks = 0, fails = 0;
@@ -416,6 +417,172 @@ function drive(b, ms, kmh, lph, on, extra) {
         ok(S2.pair !== S.pair && readJ(path.join(dir, 'sync.json')).pair === S2.pair, 'sync: a new code');
     }
 
+    /* ---------- clock.js: a head unit whose clock is 10 h 26 min 22 s behind, in California ---------- */
+    {
+        const ck = require(path.join(APP, 'clock.js')), { CarClock, parts, midnight } = ck;
+        const { Sync } = require(path.join(APP, 'sync.js'));
+        const SLOW = 37582000, H = 3600000, DAY = 86400000;
+        // PST, PDT from 2027-03-14 10:00 UTC, PST from 2027-11-07 09:00 UTC
+        const ZONE = { name: 'America/Los_Angeles', at: [[1735689600000, -480], [1741514400000, -420], [1762074000000, -480], [1772964000000, -420], [1793523600000, -480], [1805018400000, -420], [1825578000000, -480]] };
+        /** PST wall time -> true ms */
+        const la = (mo, d, h, mi, s) => Date.UTC(2026, mo - 1, d, h + 8, mi || 0, s || 0);
+        const shows = (t, o) => { const d = new Date(t - 8 * H + (o || 0)); return { statusDisplayClockTimeDate: 1, displayHour: d.getUTCHours(), displayMinute: d.getUTCMinutes(), displaySecond: d.getUTCSeconds() }; };
+        /** a car: true time T.t, its clock behind by T.slow */
+        const car = (t, dir) => {
+            const T = { t, slow: SLOW, dir: dir || tmp() };
+            T.open = () => {
+                T.clock = new CarClock({ dir: T.dir, log: LOG, sys: () => T.t - T.slow });
+                T.L = new Ledger({ dir: T.dir, now: () => T.clock.now(), log: LOG });
+                T.steps = [];
+                T.clock.onStep = (s) => { T.steps.push(s); if (s.first) T.L.adopt(s.skew, s.shift); else T.L.clockStep(s.delta); };
+                if (T.clock.known) T.L.adopt(T.clock.s.first.skew, T.clock.s.first.shift);
+            };
+            T.open();
+            T.drive = (ms, kmh, on) => { let e = null; for (let i = 0; i < ms; i += 500) { T.t += 500; const r = T.L.feed(T.clock.now(), { speed: kmh, lph: on === false ? 0 : 6, on: on !== false }); if (r.ended) e = r.ended; } return e; };
+            T.answer = (rtt, zone) => { const t0 = T.t - T.slow; T.t += rtt || 400; return T.clock.server(T.t - (rtt || 400) / 2, t0, T.t - T.slow, zone === undefined ? ZONE : zone); };
+            return T;
+        };
+
+        // the local time before any sync: the cluster's, to the second
+        const A = car(la(11, 30, 22, 0));
+        ok(!A.clock.known && A.clock.now() === A.t - SLOW, 'clock: not known yet: the head unit\'s own time');
+        A.clock.kombi(shows(A.t));
+        ok(hm(A.clock.now()) === '10:00 PM' && dayKey(A.clock.now()) === '2026-11-30', 'clock: the hours and the day as the dashboard shows them (' + dayKey(A.clock.now()) + ' ' + hm(A.clock.now()) + ')');
+        const at = (h, mi, s) => { const t = la(12, 1, h, mi, s); return dayKey(t - SLOW); };
+        ok(at(0, 0, -1) === '2026-11-30' && at(0, 0, 1) === '2026-12-01', 'clock: a new day at the dashboard\'s midnight, not 3 min 38 s early');
+        ok(car(A.t, A.dir).clock.s.fixed === A.clock.s.fixed && hm(A.clock.now()) === '10:00 PM', 'clock: kept over a restart');
+
+        // a book by the wrong clock: a trip over the month's last midnight, a route, a fill-up
+        A.L.setPrice(4 / L_PER_GAL);
+        A.t = la(11, 30, 23, 30);
+        A.L.routeStart();
+        A.drive(H, 60);                                           // 23:30 - 00:30
+        const tr = A.drive(END_MS + 60000, 0, false);
+        const rt = A.L.routeStop();
+        A.L.addRefuel({ id: 'f' + Math.round(A.clock.now()), at: A.clock.now(), before: 10, after: 50, l: 40, perL: 1, cost: 40, odo: 1, prevAt: A.clock.now() - DAY, prevOdo: 0 });
+        A.t = la(12, 1, 7, 0);
+        A.drive(30 * 60000, 80);
+        const t2 = A.drive(END_MS + 60000, 0, false);
+        A.drive(10 * 60000, 40);                                  // one going on
+        A.L.save(true);
+        ok(tr && tr.start === la(11, 30, 23, 30, 0) - SLOW + 500 && monthKeyOf(tr.start) === '2026-11', 'clock: kept by the wrong clock at first');
+        ok(tr.parts && near(tr.parts['2026-11-30'].km, 30, 0.05) && near(tr.parts['2026-12-01'].km, 30, 0.05), 'ledger: a trip over midnight keeps each day\'s part');
+        const nov = A.L.day('2026-11-30').km, dec = A.L.day('2026-12-01').km;
+        ok(near(nov, 30, 0.05) && near(dec, 30 + 40 + 40 / 6, 0.1), 'ledger: the days by the dashboard\'s midnight (' + nov.toFixed(1) + ', ' + dec.toFixed(1) + ' km)');
+        fs.writeFileSync(path.join(A.dir, 'before.json'), fs.readFileSync(path.join(A.dir, 'state.json')));
+        const copy = tmp();
+        const cp = (a, b) => { fs.readdirSync(a).forEach((f) => { const x = path.join(a, f), y = path.join(b, f); if (fs.statSync(x).isDirectory()) { try { fs.mkdirSync(y); } catch (e) { /* there */ } cp(x, y); } else fs.writeFileSync(y, fs.readFileSync(x)); }); };
+        cp(A.dir, copy);
+
+        // the CRM's answer: everything moves once, the ids and the days stay
+        const id1 = tr.id, rid = rt.id, curKm = A.L.cur.km;
+        ok(A.answer(400, null) === null && !A.clock.known, 'clock: no zone in the answer: not used');
+        ok(A.answer(400) === 'first' && A.clock.known && Math.abs(A.clock.now() - A.t) <= 1 && Math.abs(A.clock.skew - SLOW) <= 1, 'clock: the true time from the answer (' + A.clock.skew + ')');
+        const all = A.L.pending(-1, 100), n1 = all.trips.find((x) => x.id === id1), n2 = all.trips.find((x) => x.id === t2.id);
+        ok(all.trips.length === 2 && near(n1.start, la(11, 30, 23, 30), 501) && near(n1.end, la(12, 1, 0, 30), 501), 'adopt: the trips at their true time, their ids kept');
+        ok(near(n2.start, la(12, 1, 7, 0), 501) && hm(n2.start) === '7:00 AM' && dayKey(n2.start) === '2026-12-01', 'adopt: 7:00 AM is 7:00 AM');
+        ok(all.routes[0].id === rid && near(all.routes[0].start, la(11, 30, 23, 30), 1) && near(A.L.route.last.start, all.routes[0].start, 1), 'adopt: the route too, once');
+        ok(near(all.refuels[0].at - all.refuels[0].prevAt, DAY, 1) && near(all.refuels[0].at, la(12, 1, 0, 41), 1), 'adopt: the fill-up and the one before');
+        ok(near(A.L.day('2026-11-30').km, nov) && near(A.L.day('2026-12-01').km, dec) && A.L.cur.km === curKm && near(A.L.cur.start, la(12, 1, 7, 41), 501), 'adopt: the days\' totals and the trip going on stay');
+        ok(readJ(path.join(A.dir, 'trips', '2026-11.json')).length === 1 && readJ(path.join(A.dir, 'trips', '2026-12.json')).length === 1, 'adopt: the months\' files');
+        ok(!A.L.adopt(SLOW, 0) && A.L.pending(-1, 100).trips[0].start === n1.start, 'adopt: never twice');
+        // a drive goes on over it: no gap, no second trip
+        A.drive(60000, 60);
+        ok(A.L.cur && near(A.L.cur.km, curKm + 1, 0.05), 'adopt: the trip goes on');
+        A.L.save(true); A.open();
+        ok(A.clock.known && Math.abs(A.clock.now() - A.t) <= 1 && A.L.ck && A.L.pending(-1, 100).trips.find((x) => x.id === id1).start === n1.start, 'adopt: the same after a restart');
+        // the lists: the part after midnight on its own day
+        const d1 = A.L.tripsOf('2026-12-01'), carry = d1[d1.length - 1];
+        ok(d1.length === 3 && d1[0].live && carry.carry && carry.id === id1 && hm(carry.start) === '12:00 AM' && near(carry.km, 30, 0.05) && near(carry.from, n1.start, 1), 'ledger: the day shows the part after midnight (' + d1.length + ')');
+        ok(A.L.tripsOf('2026-11-30').length === 1 && !A.L.tripsOf('2026-11-30')[0].carry && A.L.recent(10).length === 4, 'ledger: and the trip itself on its first day');
+        // the phone deletes by the old id
+        ok(A.L.deleteRecord('trip', id1) && near(A.L.day('2026-11-30').km, 0, 0.01) && near(A.L.day('2026-12-01').km, dec - 30 + 1, 0.06), 'ledger: deleted by its id from before, its part gone from each day');
+
+        // stopped in the middle: some records moved, the state not: the next start finishes it, nothing moves twice
+        const B = car(A.t, copy);
+        B.clock.s.skew = SLOW; B.clock.known = true; B.clock.s.zone = ZONE; B.clock.s.first = { skew: SLOW, shift: 0 }; B.clock._save();
+        const f11 = path.join(copy, 'trips', '2026-11.json'), l11 = readJ(f11);
+        l11[0].start += SLOW; l11[0].end += SLOW; l11[0].ck = 1;
+        fs.writeFileSync(path.join(copy, 'trips', '2026-12.json'), JSON.stringify(readJ(path.join(copy, 'trips', '2026-12.json'))));
+        fs.writeFileSync(f11, JSON.stringify(l11));
+        B.open();
+        const bt = B.L.pending(-1, 100).trips;
+        ok(bt.length === 2 && near(bt.find((x) => x.id === id1).start, la(11, 30, 23, 30), 501) && near(bt.find((x) => x.id === t2.id).start, la(12, 1, 7, 0), 501) && B.L.ck, 'adopt: interrupted, finished at the next start, nothing twice');
+
+        // days counted on the wrong date altogether (a clock whole hours off the other way round)
+        const C = car(la(12, 5, 12, 0)); C.slow = 30 * H; C.open();
+        C.clock.kombi(shows(C.t));
+        ok(dayKey(C.clock.now()) === '2026-12-04', 'clock: a date a day behind, the hours right');
+        C.drive(10 * 60000, 60); C.answer();
+        ok(near(C.L.day('2026-12-05').km, 10, 0.02) && C.L.day('2026-12-04').km === 0, 'adopt: the days move with it');
+
+        // answers: a slow one changes nothing, a better one refines, the clock set anew is followed
+        const D = car(la(12, 8, 10, 0));
+        D.answer(400);
+        const sk = D.clock.skew;
+        D.t += 600000;
+        ok(D.clock.server(D.t - 14000, D.t - SLOW - 14000, D.t - SLOW, ZONE) === 'same' && D.clock.skew === sk, 'clock: a slow answer does not move it');
+        ok(D.clock.server(D.t, D.t - SLOW - 90000, D.t - SLOW, ZONE) === null && D.clock.server(5, 0, 1, ZONE) === null, 'clock: nonsense and answers over a minute are not used');
+        D.drive(5 * 60000, 60);
+        const c0 = D.L.cur.start;
+        D.slow = 0;                                               // corrected while driving
+        ok(D.answer(400) === 'step' && Math.abs(D.clock.now() - D.t) <= 1 && D.steps.length === 2 && !D.steps[1].first, 'clock: the head unit\'s clock set right: followed');
+        D.drive(60000, 60);
+        ok(D.L.cur.start === c0 && D.L.cur.end <= D.t && near(D.L.cur.km, 6, 0.05), 'ledger: the trip goes on over it (' + D.L.cur.km.toFixed(2) + ' km)');
+
+        // without internet: the cluster's time shows it
+        const E = car(la(12, 9, 10, 0));
+        const look = (T, n, o) => { for (let i = 0; i < n; i++) { T.t += 10000; T.clock.kombi(shows(T.t, o)); } };
+        look(E, 3); E.answer(400); look(E, 20);
+        ok(Math.abs(E.clock.now() - E.t) <= 1 && E.steps.length === 1, 'clock: the cluster agrees: nothing');
+        E.slow = 0; look(E, 5);
+        ok(E.steps.length === 1, 'clock: a jump is not believed at once');
+        look(E, 8);
+        ok(E.steps.length === 2 && Math.abs(E.clock.now() - E.t) < 1000, 'clock: the jump followed by the cluster\'s time (' + (E.clock.now() - E.t) + ' ms)');
+        E.slow = 400 * DAY + 5 * H + 433000; look(E, 12);
+        ok(E.clock.now() >= E.clock.s.at - 5 * 60000 && Math.abs((E.clock.now() - E.t) % DAY) < 1000, 'clock: a clock back at its factory date: the time of day right, never before the last answer');
+        E.answer(400);
+        ok(Math.abs(E.clock.now() - E.t) <= 1, 'clock: the next answer sets the date');
+        look(E, 20, H);
+        ok(Math.abs(E.clock.now() - E.t) <= 1, 'clock: the cluster in another time zone changes nothing');
+        // a cluster set 7 minutes ahead by hand
+        look(E, 3, 7 * 60000); E.answer(400); look(E, 20, 7 * 60000);
+        ok(Math.abs(E.clock.now() - E.t) <= 1 && near(E.clock.s.bias, 7 * 60000, 1500), 'clock: a cluster set ahead by hand: known, left alone (' + E.clock.s.bias + ')');
+        for (let i = 0; i < 20; i++) { E.t += 10000; E.clock.kombi({ statusDisplayClockTimeDate: 1, displayHour: 3, displayMinute: 3, displaySecond: 3 }); }
+        ok(Math.abs(E.clock.now() - E.t) <= 1, 'clock: a cluster time that stands still is not believed');
+
+        // California's midnight, summer time, the weeks
+        const eve = la(12, 18, 23, 59, 59);
+        ok(dayKey(eve) === '2026-12-18' && dayKey(eve + 1000) === '2026-12-19' && midnight(2026, 11, 19) === eve + 1000, 'zone: the new day at 00:00:00 in California');
+        const spring = Date.UTC(2027, 2, 14, 8), p3 = parts(Date.UTC(2027, 2, 14, 10));
+        ok(midnight(2027, 2, 14) === spring && midnight(2027, 2, 15) - spring === 23 * H && p3.h === 3 && p3.d === 14, 'zone: summer time: 2 AM is 3 AM, a day of 23 hours');
+        ok(midnight(2026, 12, 1) === Date.UTC(2027, 0, 1, 8) && midnight(2026, 12, 0) === Date.UTC(2026, 11, 31, 8), 'zone: months over the year\'s end');
+        E.t = Date.UTC(2027, 2, 17, 19); E.slow = 0; E.clock.s.skew = 0;
+        const wk = E.L.period('week', 0, 0), mo = E.L.period('month', 0), yr = E.L.period('year', 1);
+        ok(wk.from === '2027-03-14' && wk.to === '2027-03-20' && wk.days.length === 7 && mo.days.length === 31 && yr.from === '2026-01-01' && yr.days.length === 365, 'zone: the week, the month, the year over it');
+
+        // through sync.js: the first round by the old clock, then true times
+        const F = car(la(12, 18, 23, 0));
+        F.clock.kombi(shows(F.t));
+        F.drive(20 * 60000, 60); F.drive(END_MS + 60000, 0, false);
+        const S = new Sync({ ledger: F.L, clock: F.clock, dir: F.dir, log: LOG, now: () => F.t - F.slow, state: () => ({ at: F.clock.now() }) });
+        const sent = [];
+        S.request = async (b) => { const q = JSON.parse(b); sent.push(q); F.t += 600; return { status: 200, body: JSON.stringify({ ok: true, cursor: 0, deleted: [], edits: [], price: null, phones: 1, now: F.t - 300, zone: ZONE }) }; };
+        await S.run(true);
+        ok(sent[0].clock.known === false && near(sent[0].trips[0].start, la(12, 18, 23, 0) - SLOW, 501) && near(sent[0].state.at, F.t - SLOW, 1000), 'sync: the first round says its times are the old clock\'s');
+        ok(F.clock.known && Math.abs(S.lastOk - F.t) <= 1 && S.pending() === 0, 'sync: the answer sets the clock; nothing sent again');
+        F.drive(40 * 60000, 60); F.drive(END_MS + 60000, 0, false);
+        await S.run(true);
+        const tz = sent[1].trips[0];
+        ok(sent[1].clock.known === true && near(sent[1].clock.skew, SLOW, 2) && sent[1].trips.length === 1 && near(tz.start, la(12, 18, 23, 31), 2000) && tz.parts && Object.keys(tz.parts).join() === '2026-12-18,2026-12-19', 'sync: the next trip at its true time, its days');
+        F.slow += 12 * H;                                         // the clock falls back: no 12 hours without a sync
+        ok(S.tick(true) !== null, 'sync: the clock set back does not stop the rounds');
+        await new Promise((r) => setTimeout(r, 5));
+        ck.reset();
+        // a phone whose price or delete comes in the same answer
+        ok(new Ledger({ dir: F.dir, now: () => F.t, log: LOG }).ck === true, 'ledger: the mark kept');
+    }
+
     /* ---------- main.js: counting from the car's signals ---------- */
     {
         const sentDme = [];
@@ -482,6 +649,17 @@ function drive(b, ms, kmh, lph, on, extra) {
         ok(near(b.ledger.perL * L_PER_GAL, 3.9, 1e-4), 'main: "as set on the screen" keeps it');
         ok(b.sync && b.refuel && /^[A-Z2-9]{8}$/.test(b.sync.pair), 'main: the sync and the fill-ups watch');
         ok(b.refuel.win.length >= 1 && b.refuel.win[b.refuel.win.length - 1].v === 41, 'main: the cluster\'s level feeds the fill-ups');
+        // the true time: the cluster's hours first, the CRM's answer moves the book
+        const K = watches['de.bmw.infotainment.KombiIF'], sysNow = Date.now(), here = new Date(sysNow + 3 * 3600000 + 100000);
+        ok(typeof K.statusShowTimeDate === 'function', 'main: watches the cluster\'s clock');
+        K.statusShowTimeDate({ statusDisplayClockTimeDate: 1, displayHour: here.getUTCHours(), displayMinute: here.getUTCMinutes(), displaySecond: here.getUTCSeconds() });
+        ok(!b.clock.known && hm(b.clock.now(), true) === ('0' + here.getUTCHours()).slice(-2) + ':' + ('0' + here.getUTCMinutes()).slice(-2), 'main: the hours as on the dashboard');
+        const a0 = b.ledger.tripA.since, s0 = b.ledger.cur.start, today0 = b.ledger.cur.km;
+        const sys1 = Date.now();
+        b.clock.server(sys1 + 37582000, sys1, sys1, { name: 'America/Los_Angeles', at: [[1735689600000, -480]] });
+        ok(b.ledger.ck && b.ledger.tripA.since === a0 + 37582000 && b.ledger.cur.start === s0 + 37582000 && b.refuel.win.length === 0, 'main: the answer moves Trip A and the trip to the true time');
+        await wait(80);
+        ok(b.ledger.cur && b.ledger.cur.start === s0 + 37582000 && b.ledger.cur.km >= today0, 'main: the trip goes on');
         b.sync.kick(0);
         await wait(SYNC_WAIT);
         ok(b.sync.status === 'no-service' || b.sync.status === 'offline', 'main: a sync round ran, no relay here (' + b.sync.status + ')');
@@ -500,7 +678,7 @@ function drive(b, ms, kmh, lph, on, extra) {
         b.ledger.routeStart();
         const st = { tab: 0, calMonth: { y: new Date().getFullYear(), m: new Date().getMonth() }, calDay: dayKey(Date.now()), statsKind: 'week', statsBack: 0, scroll: {}, scrollKey: null };
         const act = new Proxy({}, { get: () => () => {} });
-        const P = pages({ ledger: b.ledger, live: b.live, cleaner: b.cleaner, settings: bg.settings, act, st, U: units(bg.settings.get), next: b.next, sync: b.sync });
+        const P = pages({ ledger: b.ledger, live: b.live, cleaner: b.cleaner, settings: bg.settings, act, st, U: units(bg.settings.get), next: b.next, sync: b.sync, clock: b.clock });
         ok(TABS.length === 8 && TABS.indexOf('Fill-ups') === 4 && TABS.indexOf('Phone') === 6, 'pages: eight tabs');
         if (!t || !Canvas) ok(false, 'pages: no theme / canvas to draw with');
         else {
